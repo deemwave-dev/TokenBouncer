@@ -1,0 +1,63 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# TokenBouncer local session caches & logs (keep private)
+.tokenbouncer/
+
+# Waitlist / PII files
+beta_signups.csv
+beta.html
+
+# Raw design & scratch media files (keep repo lean)
+*.psd
+*.aep
+*.aep_AME/
+*.mp4
+*.webm
+deck.html
+scripts/
+assets/sprites/test_*.png
+assets/sprites/probe_*.png
+assets/Generated_Sprites.psd
+
+# Test & coverage caches
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE / Editor configurations
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS generated files
+.DS_Store
+Thumbs.db
+
+# Scratch & test outputs
+test_out.txt
+test_raw_gifs.html
+*.bak
+*.bak.*
+test_*.png
+test_*.html
+probe_*.png
+
+# Runtime dashboard & local MCP configurations
+Dashboard.html
+.mcp.json

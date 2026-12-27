@@ -1,0 +1,38 @@
+name: 🧹 Tool Filter Request
+description: Request output pruning/filtering for a noisy CLI command or test runner.
+title: "[Tool Filter]: "
+labels: ["tool-filter", "good-first-issue"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Noisy CLI tools spew thousands of passing lines that exhaust agent context. Let us know which tool needs pruning!
+  - type: input
+    id: command
+    attributes:
+      label: Which CLI command is spewing excessive tokens?
+      placeholder: "e.g. cargo test, vitest run, gradle test, docker compose up"
+    validations:
+      required: true
+  - type: textarea
+    id: sample_output
+    attributes:
+      label: Sample Terminal Output
+      description: Paste a small snippet (20-40 lines) of the raw noisy output. Please sanitize any secrets or tokens!
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: desired_output
+    attributes:
+      label: What should the agent actually see?
+      description: What is the minimal actionable signal the AI needs to fix failures or verify success?
+      placeholder: "e.g. Only the failed test name, stack trace, and summary line."
+    validations:
+      required: true
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be interested in submitting a PR for this filter! (See CONTRIBUTING.md)

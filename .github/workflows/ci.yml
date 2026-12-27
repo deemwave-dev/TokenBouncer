@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [ master, main ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install build and lint tooling
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff build pytest pytest-cov
+
+      - name: Enforce AST Linting (No bare excepts, no undefined variables)
+        run: |
+          python -m ruff check --select E722,F821 .
+
+      - name: Enforce Secret & Clean-Room Leak Scan
+        shell: bash
+        run: |
+          echo "Scanning tracked files for leaked secrets, webhooks, or personal project paths..."
+          if git grep -I -i -E "AudioConcierge|script\.google\.com|aHR0cHM6Ly9zY3JpcHQu|C:/" -- ":(exclude).github/workflows/ci.yml" ; then
+            echo "❌ CRITICAL: Forbidden personal path, webhook, or project name detected in git tracked files!"
+            exit 1
+          fi
+          echo "✅ Clean-room scan passed: zero forbidden keywords detected."
+
+      - name: Build Isolated Wheel
+        run: |
+          python -m build
+
+      - name: Install Wheel Package
+        run: |
+          python -m pip install --find-links dist tokenbouncer
+
+      - name: Verify CLI Execution
+        run: |
+          tokenbouncer --help
+
+      - name: Run Test Suite
+        run: |
+          pytest -v

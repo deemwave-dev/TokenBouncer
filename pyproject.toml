@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokenbouncer"
+version = "3.2.1"
+description = "Context Protection & Token Reduction Execution Proxy for AI Coding Agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["mcp", "tokens", "ai-agents", "context-window", "tree-sitter", "ccr", "prompt-cache"]
+authors = [
+  { name = "TokenBouncer Contributors" }
+]
+dependencies = [
+  "mcp>=1.2.0",
+  "tree-sitter>=0.22.0",
+  "tree-sitter-language-pack>=0.2.0"
+]
+
+[project.urls]
+Homepage = "https://github.com/deemwave-dev/TokenBouncer"
+Repository = "https://github.com/deemwave-dev/TokenBouncer.git"
+Issues = "https://github.com/deemwave-dev/TokenBouncer/issues"
+
+[project.scripts]
+tokenbouncer = "tokenbouncer.cli:main"
+tokenbouncer-init = "tokenbouncer.install:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tokenbouncer*"]
+
+[tool.setuptools.package-data]
+tokenbouncer = ["RULES_TEMPLATE.md", "hooks/*.py"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:pytest-qt"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = [
+    ".git",
+    ".tokenbouncer",
+    "build",
+    "dist",
+    "venv",
+    ".venv",
+    "scripts",
+]
+
+[tool.ruff.lint]
+select = [
+    "E722",  # Bare except
+    "F821",  # Undefined name
+]

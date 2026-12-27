@@ -1,0 +1,39 @@
+name: 💡 Feature Request or Idea
+description: Suggest an idea or new token-saving capability for TokenBouncer.
+title: "[Feature]: "
+labels: ["enhancement", "community-idea"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve TokenBouncer! Please share your idea below.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: What bottleneck or token waste pattern are you encountering with your AI coding agent?
+      placeholder: "e.g. My agent re-reads package-lock.json repeatedly during npm installs, burning 25k tokens..."
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution or Behavior
+      description: How should TokenBouncer handle or suppress this?
+      placeholder: "e.g. Add a lockfile summarizer that extracts only top-level dependency versions..."
+    validations:
+      required: true
+  - type: dropdown
+    id: agent_environment
+    attributes:
+      label: Which AI agent are you using?
+      options:
+        - Claude Code
+        - Cursor
+        - Windsurf
+        - Antigravity
+        - Cline / Roo Code
+        - GitHub Copilot
+        - Other (specify in description)
+    validations:
+      required: true

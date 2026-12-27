@@ -1,0 +1,25 @@
+#!/bin/sh
+# TokenBouncer Tracked Pre-Commit Hook (.githooks/pre-commit)
+# Enforces clean-room zero-leak policy and YAGNI review on staged diffs.
+
+# Probe for a *working* interpreter (on Windows `python3` may be the Microsoft Store stub)
+PY_BIN=""
+for candidate in python python3 py; do
+    if "$candidate" -c "import sys" >/dev/null 2>&1; then
+        PY_BIN="$candidate"
+        break
+    fi
+done
+
+if [ -z "$PY_BIN" ]; then
+    echo "🚫 Python interpreter not found: cannot run the clean-room audit. Commit blocked." >&2
+    exit 1
+fi
+
+# 1. Clean-Room Zero-Leak Gatekeeper (strict: blocks the commit on violation)
+"$PY_BIN" -m tokenbouncer.clean_room_audit || exit 1
+
+# 2. Diff Pruner YAGNI / Bloat Audit (informational review)
+"$PY_BIN" -m tokenbouncer.cli review --staged || true
+
+exit 0
