@@ -2,11 +2,11 @@
 
 > **Local Context Protection, Loop Guard & Workspace Bouncer for AI Coding Agents**
 
-[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-teal.svg)](https://github.com/deemwave-dev/TokenBouncer)
+[![Version: 3.2.1](https://img.shields.io/badge/Version-3.2.1-008080)](https://github.com/deemwave-dev/TokenBouncer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-emerald.svg)](https://python.org)
 [![CI](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml/badge.svg)](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml)
-[![MCP Compatible](https://img.shields.io/badge/MCP-1.2.0%2B-purple.svg)](https://modelcontextprotocol.io)
+[![MCP Compatible](https://img.shields.io/badge/MCP-1.2.0%2B-8a2be2)](https://modelcontextprotocol.io)
 
 AI coding agents act like hyperactive interns with your credit card—reading thousand-line files top-to-bottom, looping on the exact same error while editing the wrong code until your quota dies, and poking into `.env` files. **TokenBouncer** sits locally at the door as a **zero-LLM, zero-daemon bouncer**: it strips log and file noise before it hits your context window (while keeping full logs saved locally one lookup away), stops retry and same-error thrash loops early before Attempt 3, and blocks `.env`/secret files at the workspace boundary.
 
