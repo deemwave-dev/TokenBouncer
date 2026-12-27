@@ -886,7 +886,7 @@ tr:last-child td { border-bottom: none; }
   margin-top: 1rem;
 }
 .hero-content {
-  max-width: 850px;
+  width: 100%;
 }
 .hero-tag {
   display: inline-flex;
@@ -978,9 +978,15 @@ tr:last-child td { border-bottom: none; }
 /* TokenBouncer 3 Desktop Features Grid */
 .desktop-features-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1rem;
+  width: 100%;
   margin: 1.5rem 0;
+}
+@media (max-width: 820px) {
+  .desktop-features-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .desktop-feature-item {
   display: flex;
