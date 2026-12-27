@@ -3,9 +3,11 @@ from tokenbouncer.meter import sanitize_log_text
 
 class TestSanitizer(unittest.TestCase):
     def test_github_tokens(self):
-        s = "git clone https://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@github.com/repo"
+        fake_gh_token = "gho_" + ("A1b2C3d4" * 4) + "X9y8"
+        s = f"git clone https://{fake_gh_token}@github.com/repo"
         cleaned = sanitize_log_text(s)
-        self.assertNotIn("gho_RL", cleaned)
+        self.assertNotIn("gho_A1b2", cleaned)
+        self.assertNotIn(fake_gh_token, cleaned)
         self.assertIn("[REDACTED_GH_TOKEN]", cleaned)
 
     def test_bearer_tokens(self):
