@@ -210,7 +210,8 @@ def test_p1_valid_fix_after_two_identical_failures_executes_and_passes(
     db = StateDB(str(repo / ".tokenbouncer" / "state.db"))
     _bind_db(db, monkeypatch)
 
-    cmd = [sys.executable, str(runner)]
+    # Pass -B so rapid same-second/same-size module edits never hit stale __pycache__/*.pyc
+    cmd = [sys.executable, "-B", str(runner)]
 
     # Attempt 1: fails
     out1, rc1 = run_command_pruned(cmd, cwd=str(repo), session_id="s_fix")
@@ -283,7 +284,8 @@ def test_p2_untracked_file_content_edits_update_fingerprint_and_unblock_fix(
         "assert RESULT == 42, 'bad RESULT'\n",
         encoding="utf-8",
     )
-    cmd = [sys.executable, str(check_untracked)]
+    # Pass -B so rapid same-second 12-byte edits ('10' -> '20' -> '42') never load stale .pyc bytecode
+    cmd = [sys.executable, "-B", str(check_untracked)]
 
     untracked_mod.write_text("RESULT = 10\n", encoding="utf-8")
     _, rc1 = run_command_pruned(cmd, cwd=str(repo), session_id="s_untracked")
