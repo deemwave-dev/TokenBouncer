@@ -51,9 +51,83 @@ def format_time_saved(seconds: int) -> str:
     minutes = (total % 3600) // 60
     return f"{hours}h {minutes}m" if minutes else f"{hours}h"
 
+_URI_SCHEME_RE = re.compile(
+    r"(?i)\b(?:https?|postgresql|postgres|mysql|rediss?|mongodb(?:\+srv)?|amqps?)://"
+)
+_URI_STOP_RE = re.compile(r"""[\s"'<>`,;]""")
+
+# Pre-compiled O(n) ReDoS-safe secret patterns (Steps 3 & 4)
+_STEP3_KV_SECRET_RE = re.compile(
+    r"(?i)(?<![a-zA-Z0-9_.-])"
+    r'((?:[a-z0-9_.-]{0,64}(?:token|secret|password|passwd|pwd|bearer)|'
+    r'(?:[a-z0-9_.-]{0,64}[_-])?(?:api_?key|private_?key|access_?key|secret_?key|client_?key|auth_?key|ssh_?key|key|pass|auth))["\']?)'
+    r'(\s{0,8}[:=]\s{0,8})(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)'
+)
+_STEP4_CLI_AUTH_RE = re.compile(
+    r'(?i)((?:(?:^|(?<=[\s"\'(\[{;,]))--?[a-z0-9_-]{0,64}(?:token|key|secret|password|pass|passwd|pwd|auth))|\b(?:Bearer|Basic))'
+    r'([ \t]{1,16})(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)'
+)
+
+
+def _mask_single_uri(scheme: str, rest: str) -> str:
+    """
+    Linear-time O(n) URI credential masker for a single bounded URI candidate.
+    Uses the last '@' before the host so passwords containing special characters
+    (!@#$%^&*~+=/?) and multiple '@' signs are masked cleanly without ReDoS risk.
+    """
+    at_idx = rest.rfind("@")
+    if at_idx == -1:
+        return f"{scheme}{rest}"
+    userinfo = rest[:at_idx]
+    host_part = rest[at_idx + 1:]
+    if not host_part:
+        return f"{scheme}{rest}"
+    colon_idx = userinfo.find(":")
+    if colon_idx == -1:
+        return f"{scheme}{rest}"
+    username = userinfo[:colon_idx]
+    password = userinfo[colon_idx + 1:]
+    if not password or any(ch in username for ch in "/?#@"):
+        return f"{scheme}{rest}"
+    return f"{scheme}[REDACTED]@{host_part}"
+
+
+def _redact_credential_uris(text: str) -> str:
+    """
+    Scan each `scheme://` occurrence individually in O(n) time, stopping each URI
+    candidate before whitespace, quotes, `<>`, backticks, `,`, `;`, OR the next `scheme://`.
+    Prevents comma-separated or query-embedded URIs from merging and leaking credentials.
+    """
+    matches = list(_URI_SCHEME_RE.finditer(text))
+    if not matches:
+        return text
+
+    out_parts: List[str] = []
+    cursor = 0
+    total = len(matches)
+    text_len = len(text)
+
+    for idx, m in enumerate(matches):
+        scheme_start = m.start()
+        scheme_end = m.end()
+        if scheme_start < cursor:
+            continue
+
+        next_scheme_start = matches[idx + 1].start() if idx + 1 < total else text_len
+        stop_match = _URI_STOP_RE.search(text, scheme_end, next_scheme_start)
+        uri_end = stop_match.start() if stop_match is not None else next_scheme_start
+
+        out_parts.append(text[cursor:scheme_start])
+        out_parts.append(_mask_single_uri(m.group(0), text[scheme_end:uri_end]))
+        cursor = uri_end
+
+    out_parts.append(text[cursor:])
+    return "".join(out_parts)
+
+
 def sanitize_secrets(text: str) -> str:
     """
-    Redacts credentials, private keys, API tokens, and basic-auth secrets from raw text
+    Redacts credentials, private keys, API tokens, and URI/basic-auth secrets from raw text
     without rewriting ordinary filesystem paths (safe for cached command logs before disk write).
     """
     if not text:
@@ -68,25 +142,14 @@ def sanitize_secrets(text: str) -> str:
         s,
     )
 
-    # 2. URLs with embedded Basic Auth credentials
-    s = re.sub(r"(https?://)[^:\s/@]+:[^@\s]+@", r"\1[REDACTED]@", s)
+    # 2. URLs and DB/message-broker URIs with embedded credentials (O(n), ReDoS-safe)
+    s = _redact_credential_uris(s)
 
     # 3. Key-value secret assignments (env vars, YAML/JSON keys, CLI --flag=val, $token = 'val')
-    s = re.sub(
-        r'(?i)(\b(?:[a-z0-9_.-]*?(?:token|secret|password|passwd|pwd|bearer)|'
-        r'(?:[a-z0-9_.-]*?[_-])?(?:api_?key|private_?key|access_?key|secret_?key|client_?key|auth_?key|ssh_?key|key|pass|auth))["\']?)'
-        r'(\s*[:=]\s*)(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)',
-        r"\1\2[REDACTED]",
-        s,
-    )
+    s = _STEP3_KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
 
     # 4. Space-separated CLI secret flags (--token xyz, --api-key xyz) and HTTP auth schemes (Bearer xyz)
-    s = re.sub(
-        r'(?i)((?:--?[a-z0-9_-]*?(?:token|key|secret|password|pass|passwd|pwd|auth))|\b(?:Bearer|Basic))'
-        r'(\s+)(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)',
-        r"\1\2[REDACTED]",
-        s,
-    )
+    s = _STEP4_CLI_AUTH_RE.sub(r"\1\2[REDACTED]", s)
 
     # 5. Known high-entropy token prefixes (even without key names)
     s = re.sub(r"gh[pousr]_[A-Za-z0-9_]{20,}", "[REDACTED_GH_TOKEN]", s)

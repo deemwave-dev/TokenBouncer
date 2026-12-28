@@ -34,12 +34,15 @@ except ImportError as exc:
     logger.warning("Could not import tokenbouncer.config.get_logger: %s", exc)
 
 try:
-    from tokenbouncer.meter import is_tokenbouncer_disabled
+    from tokenbouncer.meter import is_tokenbouncer_disabled, sanitize_secrets
 except ImportError as exc:
     logger.warning("Could not import is_tokenbouncer_disabled: %s", exc)
 
     def is_tokenbouncer_disabled(prompt_text=None):
         return False
+
+    def sanitize_secrets(text: str) -> str:
+        return text
 
 
 SHELL_OPERATOR_PATTERN = re.compile(r"&&|\|\||[&;|^><\n\r`]|\$\(")
@@ -204,6 +207,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not command or is_tokenbouncer_disabled(command):
             return 0
 
+        sanitized_cmd = sanitize_secrets(command)
+
         # Pre-execution 3-strike circuit breaker + Same-Error Thrash Guard (ALWAYS active; strictly fail-open)
         cb_state = {
             "strikes": 0,
@@ -219,7 +224,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 from tokenbouncer.state_db import StateDB
                 cb_state = StateDB(cwd=effective_cwd).get_circuit_breaker_state(
-                    command, session_id=session_id, cwd=effective_cwd
+                    sanitized_cmd, session_id=session_id, cwd=effective_cwd
                 )
             except Exception as exc:
                 logger.warning("PreToolUse circuit breaker lookup failed (failing open): %s", exc)
@@ -233,13 +238,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 same_count = int(cb_state.get("same_error_strikes", 3))
                 edit_count = int(cb_state.get("same_error_edits", 1))
                 msg_lines = [
-                    f"🛑 TokenBouncer Same-Error Thrash Guard: blocked `{command}` before Attempt {same_count + 1} "
+                    f"🛑 TokenBouncer Same-Error Thrash Guard: blocked `{sanitized_cmd}` before Attempt {same_count + 1} "
                     f"({same_count} consecutive identical failures across {edit_count} edit(s)).",
                 ]
             else:
                 strikes = max(int(cb_state.get("strikes", 0)), int(cb_state.get("same_error_strikes", 2)))
                 msg_lines = [
-                    f"🛑 TokenBouncer Circuit Breaker: blocked `{command}` before Strike {strikes + 1} "
+                    f"🛑 TokenBouncer Circuit Breaker: blocked `{sanitized_cmd}` before Strike {strikes + 1} "
                     f"({strikes} consecutive identical failures recorded with no workspace edits).",
                 ]
             if error_snippet:

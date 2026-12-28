@@ -66,7 +66,6 @@ def main():
     band_parser = subparsers.add_parser("band", aliases=["deck"], help="Launch native always-on-top floating desktop status bar")
     band_parser.add_argument("--mini", action="store_true", help="Start minimized as a small floating button")
     band_parser.add_argument("--top", action="store_true", help="Dock to screen top")
-    band_parser.add_argument("--web", action="store_true", help="Open as HTML deck in web browser instead of desktop window")
 
     # dashboard subcommand
     dash_parser = subparsers.add_parser("dashboard", aliases=["dash"], help="Open the Visual Dashboard or Control Deck HUD")
@@ -196,20 +195,13 @@ def main():
         return 0
 
     elif args.subcommand in ["band", "deck"]:
-        if getattr(args, "web", False):
-            import webbrowser
-            from pathlib import Path
-            deck_path = os.path.join(CURRENT_DIR, "deck.html")
-            print(f"🎛️ [TokenBouncer Control Deck]\nFile: {deck_path}")
-            webbrowser.open(Path(deck_path).as_uri())
-            return 0
         try:
             from tokenbouncer.band_window import launch_band
             print("🎛️ [TokenBouncer Desktop Band: Launching always-on-top floating status bar...]")
             rc = launch_band(dock_top=getattr(args, "top", False), start_minimized=getattr(args, "mini", False))
             return rc if isinstance(rc, int) else 0
         except Exception as e:
-            print(f"⚠️ [TokenBouncer Band Unavailable]: Tkinter or desktop display unavailable ({e}). Try `tokenbouncer band --web` instead.")
+            print(f"⚠️ [TokenBouncer Band Unavailable]: Tkinter or desktop display unavailable ({e}). Try `tokenbouncer dashboard` instead.")
             return 1
 
     elif args.subcommand in ["dashboard", "dash"]:
@@ -274,11 +266,12 @@ def main():
         from tokenbouncer.meter import GLOBAL_METER
         if args.session_id:
             GLOBAL_STATE_DB.reset_turn_count(args.session_id)
+            GLOBAL_STATE_DB.reset_circuit_breaker(session_id=args.session_id)
         else:
             GLOBAL_STATE_DB.reset_all()
             GLOBAL_METER.reset_session()
         scope = args.session_id or "all sessions"
-        print(f"🔄 [TokenBouncer Reset: Cleared turn counters for {scope}]")
+        print(f"🔄 [TokenBouncer Reset: Cleared turn counters and circuit breakers for {scope}]")
         return 0
 
     elif args.subcommand == "update":

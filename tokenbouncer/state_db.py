@@ -64,6 +64,7 @@ _IGNORED_FINGERPRINT_DIRS = frozenset({
 })
 _MAX_UNTRACKED_FINGERPRINT_FILES = 200
 _MAX_UNTRACKED_HASH_BYTES = 262_144
+_LARGE_UNTRACKED_EDGE_BYTES = 65_536
 
 
 def _is_ignored_fingerprint_relpath(rel_path: str) -> bool:
@@ -144,10 +145,23 @@ def compute_working_tree_fingerprint(cwd: Optional[str] = None) -> str:
                 st = full_p.stat()
                 if not full_p.is_file():
                     continue
-                with open(full_p, "rb") as fh:
-                    sample = fh.read(_MAX_UNTRACKED_HASH_BYTES)
-                content_digest = hashlib.sha256(sample).hexdigest()[:16]
-                untracked_hashes.append(f"{rel_p}:{st.st_size}:{content_digest}")
+                if st.st_size <= _MAX_UNTRACKED_HASH_BYTES:
+                    with open(full_p, "rb") as fh:
+                        sample = fh.read(_MAX_UNTRACKED_HASH_BYTES)
+                    content_digest = hashlib.sha256(sample).hexdigest()[:16]
+                    untracked_hashes.append(f"{rel_p}:{st.st_size}:{content_digest}")
+                else:
+                    with open(full_p, "rb") as fh:
+                        head_bytes = fh.read(_LARGE_UNTRACKED_EDGE_BYTES)
+                        fh.seek(max(0, st.st_size - _LARGE_UNTRACKED_EDGE_BYTES))
+                        tail_bytes = fh.read(_LARGE_UNTRACKED_EDGE_BYTES)
+                    h = hashlib.sha256()
+                    h.update(head_bytes)
+                    h.update(b"\x00TAIL\x00")
+                    h.update(tail_bytes)
+                    h.update(f":{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
+                    content_digest = h.hexdigest()[:16]
+                    untracked_hashes.append(f"{rel_p}:{st.st_size}:{st.st_mtime_ns}:{content_digest}")
                 count += 1
                 if count >= _MAX_UNTRACKED_FINGERPRINT_FILES:
                     break
@@ -419,8 +433,12 @@ class StateDB:
     # ==========================================
     @staticmethod
     def normalize_command(command: str) -> str:
-        """Strips surrounding whitespace, flags, and temporary parameters for robust matching."""
-        cmd = command.strip()
+        """Sanitizes secrets and strips surrounding whitespace/verbosity flags for consistent key matching."""
+        try:
+            from tokenbouncer.meter import sanitize_secrets
+            cmd = sanitize_secrets(command).strip()
+        except Exception:
+            cmd = command.strip()
         # Remove trailing flags like -v, --verbose, -q
         cmd = re.sub(r'\s+-(?:v+|q|s)\b', '', cmd)
         return cmd
@@ -433,6 +451,7 @@ class StateDB:
         - Durations (1.42s, 12ms)
         - Hex memory addresses (0x7f8b9c)
         - Thread / PID numbers
+        - Ephemeral pytest / temp directory segments (pytest-N, pytest-of-*, tmpXXXX in temp dirs)
         """
         text = error_text.strip()
         # ISO / Date timestamps
@@ -445,6 +464,18 @@ class StateDB:
         # Process / thread IDs
         text = re.sub(r'\[pid\s*\d+\]', '[pid <PID>]', text, flags=re.IGNORECASE)
         text = re.sub(r'\bthread\s*\d+\b', 'thread <TID>', text, flags=re.IGNORECASE)
+        # Ephemeral pytest and temp directory segments
+        text = re.sub(r'pytest-of-[^/\\\s"\'<>|]+', 'pytest-of-<USER>', text)
+        text = re.sub(r'(?<![A-Za-z0-9_])pytest-\d+(?![A-Za-z0-9_])', 'pytest-<N>', text)
+        tmp_seg_re = re.compile(
+            r'((?:^|[/\\])(?:tmp|temp|t|pytest-<N>|<TMP>)[/\\])tmp[a-zA-Z0-9_-]{4,}(?=[/\\]|$|[\s:"\'\),;\]])',
+            flags=re.IGNORECASE,
+        )
+        for _ in range(4):
+            updated = tmp_seg_re.sub(r'\1<TMP>', text)
+            if updated == text:
+                break
+            text = updated
         return text
 
     def compute_error_hash(self, command: str, error_text: str) -> Tuple[str, str]:
@@ -725,8 +756,16 @@ class StateDB:
                 return (0, None, None)
             return (int(row["strikes"]), row["hash_id"] or None, row["error_snippet"] or None)
 
+    @staticmethod
+    def _global_index_db_path() -> Optional[Path]:
+        """Return the global home SQLite DB path (~/.tokenbouncer/state.db) for cross-cwd hash lookups."""
+        try:
+            return (Path.home() / ".tokenbouncer" / "state.db").resolve()
+        except OSError:
+            return None
+
     def record_cached_log(self, hash_id: str, log_path: str, command: str = "") -> None:
-        """Upserts a cached log hash-to-path mapping for cross-cwd retrieval."""
+        """Upserts a cached log hash-to-path mapping locally and mirrors it to ~/.tokenbouncer/state.db."""
         clean_hash = hash_id.lstrip("#").lower()
         resolved_path = str(Path(log_path).resolve())
         now = time.time()
@@ -742,6 +781,28 @@ class StateDB:
                 """,
                 (clean_hash, resolved_path, command, now),
             )
+
+        # Mirror into global ~/.tokenbouncer/state.db so cold bouncer_peek("#<hash>") from cwd=~ resolves reliably
+        global_db = self._global_index_db_path()
+        if global_db is not None:
+            try:
+                current_db = Path(self.db_path).resolve()
+                if current_db != global_db:
+                    mirror_db = StateDB(db_path=str(global_db))
+                    with mirror_db._get_connection() as gconn:
+                        gconn.execute(
+                            """
+                            INSERT INTO cached_logs (hash_id, log_path, command, created_at)
+                            VALUES (?, ?, ?, ?)
+                            ON CONFLICT(hash_id) DO UPDATE SET
+                                log_path = excluded.log_path,
+                                command = excluded.command,
+                                created_at = excluded.created_at
+                            """,
+                            (clean_hash, resolved_path, command, now),
+                        )
+            except Exception as exc:
+                logger.warning("Failed to mirror cached log #%s into global index %s: %s", clean_hash, global_db, exc)
 
     def get_cached_log_path(self, hash_id: str) -> Optional[str]:
         """Returns the recorded absolute log path for a hash_id, or None."""

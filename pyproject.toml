@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenbouncer"
-version = "3.2.3"
+version = "3.2.4"
 description = "Context Protection & Token Reduction Execution Proxy for AI Coding Agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -28,12 +28,25 @@ Issues = "https://github.com/deemwave-dev/TokenBouncer/issues"
 tokenbouncer = "tokenbouncer.cli:main"
 tokenbouncer-init = "tokenbouncer.install:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["tokenbouncer*"]
+[tool.setuptools]
+packages = [
+  "tokenbouncer",
+  "tokenbouncer.hooks",
+  "tokenbouncer.assets.Banner",
+  "tokenbouncer.templates",
+]
+
+[tool.setuptools.package-dir]
+"tokenbouncer" = "tokenbouncer"
+"tokenbouncer.hooks" = "tokenbouncer/hooks"
+"tokenbouncer.assets.Banner" = "assets/Banner"
+"tokenbouncer.templates" = "templates"
 
 [tool.setuptools.package-data]
-tokenbouncer = ["RULES_TEMPLATE.md", "hooks/*.py"]
+"tokenbouncer" = ["RULES_TEMPLATE.md"]
+"tokenbouncer.hooks" = ["*.py"]
+"tokenbouncer.assets.Banner" = ["*"]
+"tokenbouncer.templates" = ["*.md"]
 
 [tool.pytest.ini_options]
 addopts = "-p no:pytest-qt"

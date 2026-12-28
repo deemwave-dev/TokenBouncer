@@ -51,7 +51,22 @@ MAX_PEEK_OUTPUT_BYTES = 20_480
 
 _STANDALONE_SHELL_OPERATORS = frozenset({"&", "&&", "||", "|", ";", "^", ">", ">>", "<", "<<"})
 _WIN_BATCH_METACHARS = ("&", "|", "<", ">", "^", "\r", "\n", "%")
+_WIN_BATCH_DELAYED_EXPANSION_RE = re.compile(r"![^!\r\n]+!")
 _NULL_DEVICE_NAMES = frozenset({"/dev/null", "nul", "-"})
+_SENSITIVE_GLOB_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".pkcs12")
+_SENSITIVE_GLOB_PREFIXES = (
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".pgpass",
+    ".htpasswd",
+    "kubeconfig",
+)
+_SENSITIVE_GLOB_DIRS = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker"})
 
 
 def _get_state_db(cwd: Optional[str] = None) -> StateDB:
@@ -64,18 +79,25 @@ def _get_state_db(cwd: Optional[str] = None) -> StateDB:
 
 
 def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
-    """Detect unquoted shell operators (&, &&, ||, |, ;, ^, >, <, `, $(), newlines, and Windows .cmd/.bat metacharacters."""
+    """Detect unquoted shell operators (&, &&, ||, |, ;, ^, >, <, `, $(), newlines, and Windows .cmd/.bat metacharacters)."""
     if isinstance(command, Sequence) and not isinstance(command, (str, bytes)):
         tokens = [str(t) for t in command]
         for token in tokens:
             tok = token.strip()
             if tok in _STANDALONE_SHELL_OPERATORS:
                 return tok
-        if tokens and tokens[0].strip().lower().endswith((".cmd", ".bat")):
+        is_batch_ctx = bool(tokens) and (
+            tokens[0].strip().lower().endswith((".cmd", ".bat"))
+            or _normalize_exe_name(tokens[0]) == "cmd"
+        )
+        if is_batch_ctx:
             for arg in tokens[1:]:
                 for meta in _WIN_BATCH_METACHARS:
                     if meta in arg:
                         return "\\n" if meta == "\n" else ("\\r" if meta == "\r" else meta)
+                delayed = _WIN_BATCH_DELAYED_EXPANSION_RE.search(arg)
+                if delayed:
+                    return delayed.group(0)
         return None
 
     if not isinstance(command, str):
@@ -83,7 +105,17 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
 
     in_single = False
     in_double = False
-    is_win_batch_prefix = bool(re.match(r"""^\s*(?:"[^"]+\.(?:cmd|bat)"|'[^']+\.(?:cmd|bat)'|\S+\.(?:cmd|bat))(?:\s|$)""", command, re.IGNORECASE))
+    is_win_batch_prefix = bool(
+        re.match(
+            r"""^\s*(?:"[^"]+\.(?:cmd|bat)"|'[^']+\.(?:cmd|bat)'|\S+\.(?:cmd|bat)|(?:"[^"]*[/\\])?cmd(?:\.exe)?"?)(?:\s|$)""",
+            command,
+            re.IGNORECASE,
+        )
+    )
+    if is_win_batch_prefix:
+        delayed = _WIN_BATCH_DELAYED_EXPANSION_RE.search(command)
+        if delayed:
+            return delayed.group(0)
     i = 0
     n = len(command)
     while i < n:
@@ -168,17 +200,24 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
 
 
 def _detect_batch_arg_injection(argv: Sequence[str]) -> Optional[str]:
-    """Reject cmd.exe metacharacters in arguments when the resolved executable is a .bat/.cmd script."""
+    """
+    Cooperative guardrail: reject cmd.exe metacharacters and delayed-expansion (!VAR!)
+    in arguments when invoking a .bat/.cmd script or batch context.
+    """
     if not argv:
         return None
     exe_lower = str(argv[0]).strip().lower()
-    if not exe_lower.endswith((".cmd", ".bat")):
+    is_batch_ctx = exe_lower.endswith((".cmd", ".bat")) or _normalize_exe_name(argv[0]) == "cmd"
+    if not is_batch_ctx:
         return None
     for arg in argv[1:]:
         s_arg = str(arg)
         for meta in _WIN_BATCH_METACHARS:
             if meta in s_arg:
                 return "\\n" if meta == "\n" else ("\\r" if meta == "\r" else meta)
+        delayed = _WIN_BATCH_DELAYED_EXPANSION_RE.search(s_arg)
+        if delayed:
+            return delayed.group(0)
     return None
 
 
@@ -213,10 +252,51 @@ def _enforce_output_budget(
     return capped
 
 
+def _is_sensitive_git_pathspec(token: str) -> bool:
+    """
+    Cooperative guardrail: return True if a git pathspec or glob obviously targets
+    secret/credential files (e.g., *.env, .env*, *secret*, *credential*, *.pem, *.key, id_rsa*).
+    """
+    spec = token.strip().strip("\"'")
+    if not spec:
+        return False
+
+    # Strip git pathspec magic prefixes like :(glob), :(icase,top), :/
+    spec = re.sub(r"^:\([^)]*\)", "", spec)
+    if spec.startswith(":/"):
+        spec = spec[2:]
+    if not spec:
+        return False
+
+    if _is_sensitive_path(Path(spec)):
+        return True
+
+    has_glob = any(ch in spec for ch in ("*", "?", "["))
+    if not has_glob:
+        return False
+
+    segments = [seg.lower() for seg in spec.replace("\\", "/").split("/") if seg and seg != "."]
+    for seg in segments:
+        if seg == ".env.example":
+            continue
+        if seg in _SENSITIVE_GLOB_DIRS:
+            return True
+        if ".env" in seg or "secret" in seg or "credential" in seg:
+            return True
+        if any(seg.endswith(ext) or (ext + "*") in seg or (ext + "?") in seg for ext in _SENSITIVE_GLOB_EXTENSIONS):
+            return True
+        if any(seg.startswith(prefix) for prefix in _SENSITIVE_GLOB_PREFIXES):
+            return True
+
+    return False
+
+
 def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str) -> Optional[str]:
     """
-    Guard bouncer_run against CLI bypasses targeting denied secret files or escaping the workspace
-    (e.g., `git diff --no-index /dev/null prod.env`, `git show HEAD:secrets.yaml`, `cat credentials.json`).
+    Cooperative guardrail (not a hard OS sandbox) for bouncer_run:
+    rejects obvious CLI shortcuts targeting denied secret files, shell sub-invocations
+    (`cmd /c`, `cmd /k`), `git grep --no-index`, sensitive git pathspec globs,
+    and parent-directory traversal (`../` / `..\\`) in non-git command arguments.
     Returns an access-denied message string if blocked, else None.
     """
     if not argv:
@@ -225,21 +305,30 @@ def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str)
     exe = _normalize_exe_name(argv[0])
     args = [str(a) for a in argv[1:]]
 
-    # 1. Special git flag & operand validation (-C, --git-dir, --work-tree, --no-index, HEAD:<secret>)
+    # 0. Reject Windows shell sub-invocations (`cmd /c`, `cmd /k`, `cmd.exe /c`, etc.)
+    if exe == "cmd":
+        for tok in args:
+            low = tok.strip().lower()
+            if low in ("/c", "/k") or low.startswith(("/c", "/k")):
+                return (
+                    f"Access denied: shell sub-invocation 'cmd {tok.strip()}' is blocked by "
+                    "bouncer_run cooperative guardrails; run directly in the native terminal."
+                )
+
+    # 1. Special git flag & operand validation (-C, --git-dir, --work-tree, --no-index, HEAD:<secret>, globs)
     if exe == "git":
         has_no_index = False
         after_double_dash = False
         idx = 0
         no_index_operands: List[str] = []
         git_subcmd: Optional[str] = None
-        git_dir_opts_with_arg = {"-C", "--git-dir", "--work-tree", "-c"}
 
         while idx < len(args):
             tok = args[idx]
             if after_double_dash:
                 no_index_operands.append(tok)
-                if _is_sensitive_path(Path(tok)):
-                    return f"Access denied: sensitive path '{tok}' is blocked"
+                if _is_sensitive_git_pathspec(tok):
+                    return f"Access denied: sensitive pathspec '{tok}' is blocked"
                 idx += 1
                 continue
 
@@ -288,13 +377,19 @@ def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str)
                 else:
                     no_index_operands.append(tok)
                     # Check <rev>:<path> specs like HEAD:.env or main:config/secrets.yaml
-                    if ":" in tok and not re.match(r"^[A-Za-z]:[/\\]", tok):
+                    if ":" in tok and not re.match(r"^[A-Za-z]:[/\\]", tok) and not tok.startswith(":("):
                         rev_path = tok.split(":", 1)[1]
-                        if rev_path and (_is_sensitive_path(Path(rev_path)) or _has_parent_traversal(rev_path)):
+                        if rev_path and (_is_sensitive_git_pathspec(rev_path) or _has_parent_traversal(rev_path)):
                             return f"Access denied: sensitive path '{tok}' is blocked"
-                    if _is_sensitive_path(Path(tok)):
-                        return f"Access denied: sensitive path '{tok}' is blocked"
+                    if _is_sensitive_git_pathspec(tok):
+                        return f"Access denied: sensitive pathspec '{tok}' is blocked"
             idx += 1
+
+        if git_subcmd == "grep" and has_no_index:
+            return (
+                "Access denied: 'git grep --no-index' is blocked by bouncer_run cooperative "
+                "guardrails (it searches outside git tracking and ignores .gitignore)."
+            )
 
         if has_no_index:
             for operand in no_index_operands:
@@ -305,7 +400,7 @@ def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str)
                 except (PermissionError, ValueError) as exc:
                     return str(exc)
 
-    # 2. Universal argument check for denied secret filenames across all CLI tools
+    # 2. Universal argument check for denied secret filenames and non-git path traversal
     skip_next_inline_code = False
     inline_code_flags = {"-c", "/c", "-e", "--eval", "-command"}
     for tok in args:
@@ -320,9 +415,10 @@ def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str)
             candidates.append(tok.split("=", 1)[1])
         for cand in candidates:
             cleaned = cand.strip().strip("\"'")
-            if not cleaned or "\n" in cleaned or ";" in cleaned or " " in cleaned and not os.path.exists(cleaned):
-                if not cleaned or "\n" in cleaned or ";" in cleaned:
-                    continue
+            if not cleaned or "\n" in cleaned or ";" in cleaned:
+                continue
+            if exe != "git" and ("../" in cleaned or "..\\" in cleaned or _has_parent_traversal(cleaned)):
+                return f"Access denied: parent path traversal '{cleaned}' is blocked"
             if _is_sensitive_path(Path(cleaned)):
                 return f"Access denied: sensitive path '{cleaned}' is blocked"
 
@@ -370,6 +466,104 @@ _TEST_SUMMARY_PATTERNS = (
 )
 
 
+def _split_windows_command_to_argv(text: str) -> List[str]:
+    """
+    Split a Windows command string into argv tokens preserving:
+    - Quoted option values with spaces as single tokens (e.g. --format="%H %s", --output="my dir/out.txt")
+    - Mixed single and double quotes (single quotes inside double quotes and vice versa)
+    - Literal Windows backslash paths (e.g. C:\\Users\\name\\my dir\\file.txt) with MSVCRT \\" escaping
+    """
+    args: List[str] = []
+    buf: List[str] = []
+    in_token = False
+    in_double = False
+    in_single = False
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        if not in_double and not in_single:
+            if ch.isspace():
+                if in_token:
+                    args.append("".join(buf))
+                    buf = []
+                    in_token = False
+                i += 1
+                continue
+            if ch == '"':
+                in_double = True
+                in_token = True
+                i += 1
+                continue
+            if ch == "'":
+                in_single = True
+                in_token = True
+                i += 1
+                continue
+            if ch == "\\":
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                bs_count = j - i
+                if j < n and text[j] == '"':
+                    buf.append("\\" * (bs_count // 2))
+                    if bs_count % 2 == 1:
+                        buf.append('"')
+                        in_token = True
+                        i = j + 1
+                    else:
+                        in_token = True
+                        i = j
+                else:
+                    buf.append("\\" * bs_count)
+                    in_token = True
+                    i = j
+                continue
+            buf.append(ch)
+            in_token = True
+            i += 1
+        elif in_double:
+            if ch == "\\":
+                j = i
+                while j < n and text[j] == "\\":
+                    j += 1
+                bs_count = j - i
+                if j < n and text[j] == '"':
+                    buf.append("\\" * (bs_count // 2))
+                    if bs_count % 2 == 1:
+                        buf.append('"')
+                        i = j + 1
+                    else:
+                        in_double = False
+                        i = j + 1
+                else:
+                    buf.append("\\" * bs_count)
+                    i = j
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        else:
+            if ch == "'":
+                in_single = False
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+
+    if in_double or in_single:
+        raise ValueError("No closing quotation")
+
+    if in_token:
+        args.append("".join(buf))
+
+    return args
+
+
 def _split_command_to_argv(command: Union[str, Sequence[str]]) -> List[str]:
     """Convert a command string or argv sequence into an argv list for shell=False execution."""
     if isinstance(command, (list, tuple)):
@@ -386,16 +580,7 @@ def _split_command_to_argv(command: Union[str, Sequence[str]]) -> List[str]:
     if os.name != "nt":
         return shlex.split(text, posix=True)
 
-    raw_tokens = shlex.split(text, posix=False)
-    cleaned: List[str] = []
-    for tok in raw_tokens:
-        if len(tok) >= 2 and tok[0] == '"' and tok[-1] == '"':
-            cleaned.append(tok[1:-1].replace('\\"', '"'))
-        elif len(tok) >= 2 and tok[0] == "'" and tok[-1] == "'":
-            cleaned.append(tok[1:-1])
-        else:
-            cleaned.append(tok)
-    return cleaned
+    return _split_windows_command_to_argv(text)
 
 
 def _normalize_exe_name(token: str) -> str:
@@ -660,15 +845,15 @@ def run_command_pruned(
     if batch_op is not None:
         return (
             f"❌ [Shell Operator Not Supported: '{batch_op}']\n"
-            "Windows .bat/.cmd scripts invoke cmd.exe under the hood and cannot safely receive "
-            "shell metacharacters (&, |, <, >, ^, %, newlines) via bouncer_run.\n"
+            "Windows .bat/.cmd scripts and batch contexts invoke cmd.exe under the hood and cannot safely receive "
+            "shell metacharacters (&, |, <, >, ^, %, !VAR!, newlines) via bouncer_run.\n"
             "Action: Pass plain arguments without shell metacharacters, or run directly in the native terminal.",
             2,
         )
 
     leak_violation = _check_command_secret_or_boundary_leak(argv, target_cwd)
     if leak_violation is not None:
-        logger.warning("Blocked command targeting sensitive/escaping path (%r): %s", display_cmd, leak_violation)
+        logger.warning("Blocked command targeting sensitive/escaping path (%r): %s", sanitize_secrets(display_cmd), leak_violation)
         return (f"🛡️ [Access Denied]: {leak_violation}", 1)
 
     disabled = False
@@ -677,6 +862,7 @@ def run_command_pruned(
     except Exception as exc:
         logger.warning("Failed to check TokenBouncer disabled state: %s", exc)
 
+    sanitized_cmd = sanitize_secrets(display_cmd)
     state_db = _get_state_db(target_cwd)
     pre_wt_hash: Optional[str] = None
 
@@ -695,12 +881,12 @@ def run_command_pruned(
         }
         try:
             cb_state = state_db.get_circuit_breaker_state(
-                display_cmd, session_id=session_id, cwd=target_cwd
+                sanitized_cmd, session_id=session_id, cwd=target_cwd
             )
             if isinstance(cb_state.get("worktree_hash"), str):
                 pre_wt_hash = cb_state["worktree_hash"]
         except Exception as exc:
-            logger.warning("Failed to query circuit breaker state for %r: %s", display_cmd, exc)
+            logger.warning("Failed to query circuit breaker state for %r: %s", sanitized_cmd, exc)
 
         if cb_state.get("should_block"):
             prev_hash = cb_state.get("hash_id")
@@ -710,7 +896,7 @@ def run_command_pruned(
             receipt = ""
             try:
                 receipt = GLOBAL_METER.record(
-                    0, 150, tool="bouncer_run", target=display_cmd, cwd=str(stats_root), blocked_loop=True
+                    0, 150, tool="bouncer_run", target=sanitized_cmd, cwd=str(stats_root), blocked_loop=True
                 ).get("receipt", "")
                 hud_pill = GLOBAL_METER.format_hud_pill(turn_saved_tokens=0, strikes=3)
                 emit_hud_pill(hud_pill)
@@ -969,88 +1155,285 @@ _PYTEST_SHORT_SUMMARY_RE = re.compile(r"^={3,}\s*short test summary info\s*={3,}
 _PYTEST_CAPTURED_BANNER_RE = re.compile(r"^-{3,}\s*Captured\s+.+-{3,}$")
 _PYTEST_TEST_HEADER_RE = re.compile(r"^_{3,}\s+.+\s+_{3,}$")
 _PYTEST_FINAL_BAR_RE = re.compile(r"^={3,}.*\b(?:failed|errors?)\b.*={3,}$", re.IGNORECASE)
+_CHAINED_EXCEPTION_CONNECTOR_RE = re.compile(
+    r"^(?:The above exception was the direct cause of the following exception:|"
+    r"During handling of the above exception, another exception occurred:)$"
+)
 _TRACEBACK_FRAME_RE = re.compile(
     r'^(?:\s*File\s+"[^"]+",\s+line\s+\d+|\S+\.py:\d+:\s*\S*)'
 )
 
 
+def _prune_single_traceback_block(block: Sequence[str], max_lines: int = 24) -> List[str]:
+    """Prune one Python traceback block while preserving header, entry frames, raising frame, and exception message."""
+    items = list(block)
+    if len(items) <= max_lines:
+        return items
+    head_keep = max(4, max_lines // 3)
+    tail_keep = max(8, max_lines - head_keep - 1)
+    return items[:head_keep] + ["... [intermediate frames omitted] ..."] + items[-tail_keep:]
+
+
+def _extract_chained_tracebacks(lines: Sequence[str], traceback_indices: Sequence[int]) -> str:
+    """
+    Preserve the full cause chain across chained Python exceptions
+    (`raise ... from e`, `The above exception was the direct cause...`,
+    `During handling of the above exception...`), never dropping the root cause.
+    """
+    first_tb = traceback_indices[0]
+    full_slice = list(lines[first_tb:])
+    if len(full_slice) <= 60:
+        return "\n".join(full_slice)
+
+    # Split into individual traceback blocks bounded by each `Traceback (most recent call last):`
+    blocks: List[List[str]] = []
+    for idx_pos, start_idx in enumerate(traceback_indices):
+        end_idx = traceback_indices[idx_pos + 1] if idx_pos + 1 < len(traceback_indices) else len(lines)
+        blocks.append(list(lines[start_idx:end_idx]))
+
+    if len(blocks) == 1:
+        return "\n".join(_prune_single_traceback_block(blocks[0], max_lines=36))
+
+    # Keep root cause (block 0) and outer exception (block -1), plus intermediate causes when <= 4 total
+    selected_blocks: List[List[str]] = []
+    if len(blocks) <= 4:
+        selected_blocks = blocks
+    else:
+        selected_blocks = [
+            blocks[0],
+            [f"... [{len(blocks) - 3} intermediate chained exception(s) omitted] ..."],
+            blocks[-2],
+            blocks[-1],
+        ]
+
+    per_block_budget = max(12, 56 // max(1, len(selected_blocks)))
+    rendered: List[str] = []
+    for blk in selected_blocks:
+        if len(blk) == 1 and blk[0].startswith("... ["):
+            rendered.extend(blk)
+            continue
+        # Keep any trailing chain connector line attached outside truncation
+        connector_lines: List[str] = []
+        body = list(blk)
+        while body and _CHAINED_EXCEPTION_CONNECTOR_RE.match(body[-1].strip()):
+            connector_lines.insert(0, body.pop())
+        rendered.extend(_prune_single_traceback_block(body, max_lines=per_block_budget))
+        rendered.extend(connector_lines)
+
+    return "\n".join(rendered)
+
+
+def _prune_pytest_test_section(section_lines: Sequence[str], max_lines: int) -> List[str]:
+    """
+    Prune a single pytest test failure section (`___ test_x ___` ...),
+    truncating verbose captured stdout/frames first while preserving the header,
+    chained exception connectors, `>` / `assert` lines, and `E   ` exception lines.
+    """
+    if not section_lines:
+        return []
+    header = section_lines[0]
+    body = list(section_lines[1:])
+
+    filtered: List[str] = []
+    in_captured = False
+    captured_kept = 0
+    for idx, line in enumerate(body):
+        stripped = line.strip()
+        if _PYTEST_CAPTURED_BANNER_RE.match(stripped):
+            in_captured = True
+            captured_kept = 0
+            filtered.append(line)
+            continue
+        if in_captured:
+            if captured_kept < 2:
+                filtered.append(line)
+                captured_kept += 1
+            elif captured_kept == 2:
+                filtered.append("... [captured output truncated] ...")
+                captured_kept += 1
+            continue
+        if (
+            line.startswith(("E   ", "E\t", ">   ", ">\t", "> "))
+            or "assert " in stripped
+            or "AssertionError" in stripped
+            or "Traceback (most recent call last):" in stripped
+            or _CHAINED_EXCEPTION_CONNECTOR_RE.match(stripped)
+            or _TRACEBACK_FRAME_RE.match(line)
+        ):
+            if line.startswith((">   ", ">\t", "> ")) and idx > 0:
+                prev_line = body[idx - 1]
+                if prev_line not in filtered[-2:]:
+                    filtered.append(prev_line)
+            filtered.append(line)
+        elif len(filtered) < max_lines:
+            filtered.append(line)
+
+    if len(filtered) + 1 <= max_lines:
+        return [header] + filtered
+
+    # Tighten to strictly high-signal lines (chain connectors, E   , >   , assert, final frame)
+    high_signal = [
+        ln for ln in filtered
+        if ln.startswith(("E   ", "E\t", ">   ", ">\t", "> "))
+        or "assert " in ln
+        or "AssertionError" in ln
+        or _CHAINED_EXCEPTION_CONNECTOR_RE.match(ln.strip())
+    ]
+    if high_signal and len(high_signal) + 1 <= max_lines:
+        return [header] + high_signal
+
+    avail = max(2, max_lines - 1)
+    source = high_signal if high_signal else filtered
+    if len(source) <= avail:
+        return [header] + source
+    head_n = max(1, avail // 2)
+    tail_n = max(1, avail - head_n - 1)
+    return [header] + source[:head_n] + ["... [test failure body truncated] ..."] + source[-tail_n:]
+
+
 def _extract_failing_context(lines: Sequence[str]) -> str:
     """
-    Extracts pytest assertions (`> ...`, `assert`, `E   ...`), core traceback frames,
-    and failure summaries without discarding the FAILURES block when `FAILED ` summary lines follow.
+    Extracts pytest assertions (`> ...`, `assert`, `E   ...`), chained exception root causes,
+    core traceback frames, and complete failure summaries without silently dropping middle failing tests.
     """
     if not lines:
         return "(no output)"
 
-    # 1. Structured pytest FAILURES / ERRORS extraction (preserves assert, E   , and frames)
+    # 1. Structured pytest FAILURES / ERRORS extraction
     banner_indices = [i for i, l in enumerate(lines) if _PYTEST_FAILURES_BANNER_RE.match(l.strip())]
     has_pytest_error_lines = any(l.startswith("E   ") or l.startswith(">   ") for l in lines)
     if banner_indices or has_pytest_error_lines:
         start_at = banner_indices[0] if banner_indices else 0
-        kept: List[str] = []
-        in_captured_noise = False
-        captured_lines_kept = 0
+        summary_start = next(
+            (i for i in range(start_at, len(lines)) if _PYTEST_SHORT_SUMMARY_RE.match(lines[i].strip())),
+            None,
+        )
+        body_end = summary_start if summary_start is not None else len(lines)
 
-        for idx in range(start_at, len(lines)):
-            line = lines[idx]
-            stripped = line.strip()
+        # Collect summary lines (ALL FAILED/ERROR lines + final summary bar) so NO failing test is ever silently dropped
+        summary_lines: List[str] = []
+        final_bars: List[str] = []
+        failed_nodeid_lines: List[str] = []
+        if summary_start is not None:
+            for ln in lines[summary_start:]:
+                st = ln.strip()
+                if _PYTEST_SHORT_SUMMARY_RE.match(st):
+                    continue
+                if _PYTEST_FINAL_BAR_RE.match(st):
+                    final_bars.append(ln)
+                elif st.startswith(("FAILED ", "ERROR ")):
+                    failed_nodeid_lines.append(ln)
+                elif st:
+                    summary_lines.append(ln)
+        else:
+            for ln in lines[start_at:]:
+                st = ln.strip()
+                if _PYTEST_FINAL_BAR_RE.match(st):
+                    final_bars.append(ln)
+                elif st.startswith(("FAILED ", "ERROR ")):
+                    failed_nodeid_lines.append(ln)
 
-            if _PYTEST_SHORT_SUMMARY_RE.match(stripped) or _PYTEST_TEST_HEADER_RE.match(stripped):
-                in_captured_noise = False
-                captured_lines_kept = 0
-                kept.append(line)
-                continue
+        # Parse per-test sections (`___ test_name ___`) in the body
+        body_lines = [
+            ln for ln in lines[start_at:body_end]
+            if not _PYTEST_FINAL_BAR_RE.match(ln.strip())
+            and not ln.strip().startswith(("FAILED ", "ERROR "))
+        ]
+        test_header_positions = [
+            i for i, ln in enumerate(body_lines) if _PYTEST_TEST_HEADER_RE.match(ln.strip())
+        ]
 
-            if _PYTEST_CAPTURED_BANNER_RE.match(stripped):
-                in_captured_noise = True
-                captured_lines_kept = 0
-                kept.append(line)
-                continue
+        output_parts: List[str] = []
+        if banner_indices:
+            output_parts.append(lines[banner_indices[0]])
 
-            if _PYTEST_FINAL_BAR_RE.match(stripped) or stripped.startswith(("FAILED ", "ERROR ")):
-                in_captured_noise = False
-                kept.append(line)
-                continue
+        if len(test_header_positions) > 1:
+            # Multi-failure pytest output: preserve ALL failing tests by budgeting per-test bodies first
+            sections: List[List[str]] = []
+            for pos_idx, h_idx in enumerate(test_header_positions):
+                nxt = test_header_positions[pos_idx + 1] if pos_idx + 1 < len(test_header_positions) else len(body_lines)
+                sections.append(body_lines[h_idx:nxt])
 
-            if in_captured_noise:
-                if captured_lines_kept < 4:
-                    kept.append(line)
-                    captured_lines_kept += 1
-                elif captured_lines_kept == 4:
-                    kept.append("... [captured output truncated] ...")
-                    captured_lines_kept += 1
-                continue
+            total_sections = len(sections)
+            max_body_lines = 64
+            if total_sections <= 12:
+                per_test_budget = max(4, max_body_lines // total_sections)
+                for sec in sections:
+                    output_parts.extend(_prune_pytest_test_section(sec, max_lines=per_test_budget))
+            else:
+                # Show compact details for the first 8 failing tests and list ALL failing headers/nodeids below
+                for sec in sections[:8]:
+                    output_parts.extend(_prune_pytest_test_section(sec, max_lines=6))
+                omitted_count = total_sections - 8
+                output_parts.append(
+                    f"... [truncated verbose bodies for {omitted_count} additional failing test(s) "
+                    f"— all {total_sections} failing tests listed below] ..."
+                )
+                if not failed_nodeid_lines:
+                    for sec in sections[8:]:
+                        output_parts.append(sec[0])
+        elif len(test_header_positions) == 1:
+            sec = body_lines[test_header_positions[0]:]
+            output_parts.extend(_prune_pytest_test_section(sec, max_lines=60))
+        else:
+            # No `___ test ___` headers (e.g. --tb=short or collection errors)
+            kept_flat: List[str] = []
+            in_captured = False
+            captured_kept = 0
+            for idx, line in enumerate(body_lines):
+                stripped = line.strip()
+                if _PYTEST_FAILURES_BANNER_RE.match(stripped):
+                    continue
+                if _PYTEST_CAPTURED_BANNER_RE.match(stripped):
+                    in_captured = True
+                    captured_kept = 0
+                    kept_flat.append(line)
+                    continue
+                if in_captured:
+                    if captured_kept < 3:
+                        kept_flat.append(line)
+                        captured_kept += 1
+                    elif captured_kept == 3:
+                        kept_flat.append("... [captured output truncated] ...")
+                        captured_kept += 1
+                    continue
+                if (
+                    line.startswith(("E   ", "E\t", ">   ", ">\t", "> "))
+                    or "assert " in stripped
+                    or "AssertionError" in stripped
+                    or "Traceback (most recent call last):" in stripped
+                    or _CHAINED_EXCEPTION_CONNECTOR_RE.match(stripped)
+                    or _TRACEBACK_FRAME_RE.match(line)
+                    or len(kept_flat) < 55
+                ):
+                    if line.startswith((">   ", ">\t", "> ")) and idx > 0:
+                        prev_line = body_lines[idx - 1]
+                        if prev_line not in kept_flat[-2:]:
+                            kept_flat.append(prev_line)
+                    kept_flat.append(line)
+            if len(kept_flat) > 60:
+                kept_flat = kept_flat[:35] + ["... [additional failure lines omitted] ..."] + kept_flat[-22:]
+            output_parts.extend(kept_flat)
 
-            if (
-                _PYTEST_FAILURES_BANNER_RE.match(stripped)
-                or line.startswith(("E   ", "E\t", ">   ", ">\t", "> "))
-                or "assert " in stripped
-                or "AssertionError" in stripped
-                or "Traceback (most recent call last):" in stripped
-                or _TRACEBACK_FRAME_RE.match(line)
-            ):
-                # Also include 1 preceding source line before `>` if not already present
-                if line.startswith((">   ", ">\t", "> ")) and idx > start_at:
-                    prev_line = lines[idx - 1]
-                    if prev_line not in kept[-2:]:
-                        kept.append(prev_line)
-                kept.append(line)
-            elif banner_indices and len(kept) < 60:
-                kept.append(line)
+        # Always append the complete list of ALL failed/error nodeids + final bar
+        if failed_nodeid_lines or summary_lines:
+            output_parts.append(f"=== short test summary info ({len(failed_nodeid_lines)} failed/error) ===")
+            output_parts.extend(failed_nodeid_lines)
+            output_parts.extend(summary_lines[:10])
+        elif len(test_header_positions) > 1:
+            headers_clean = [body_lines[i].strip("_ ").strip() for i in test_header_positions]
+            output_parts.append(f"=== failed tests ({len(headers_clean)} total) ===")
+            output_parts.extend(f"FAILED {h}" for h in headers_clean)
 
-        if len(kept) > 65:
-            kept = kept[:45] + ["... [additional failure lines omitted] ..."] + kept[-18:]
-        if kept:
-            return "\n".join(kept)
+        output_parts.extend(final_bars)
 
-    # 2. Standard Python Traceback (keep head + tail frames + final exception/assert lines)
+        if output_parts:
+            return "\n".join(output_parts)
+
+    # 2. Standard Python Traceback (preserve full chained exception cause chain from root cause!)
     traceback_indices = [i for i, l in enumerate(lines) if "Traceback (most recent call last):" in l]
     if traceback_indices:
-        last_tb = traceback_indices[-1]
-        tb_slice = list(lines[last_tb:])
-        if len(tb_slice) <= 40:
-            return "\n".join(tb_slice)
-        return "\n".join(tb_slice[:15] + ["... [intermediate frames omitted] ..."] + tb_slice[-20:])
+        return _extract_chained_tracebacks(lines, traceback_indices)
 
     # 3. Generic test runner / compiler failure lines + tail
     failure_indices = [i for i, l in enumerate(lines) if "=== FAILURES ===" in l or "FAILED " in l]
@@ -1061,6 +1444,39 @@ def _extract_failing_context(lines: Sequence[str]) -> str:
         return "\n".join(window + tail)
 
     return "\n".join(lines[-30:])
+
+
+def _is_trusted_cache_log_path(log_path: Path) -> bool:
+    """Return True iff log_path is a .log file inside a TokenBouncer cache directory."""
+    try:
+        resolved = log_path.resolve()
+    except OSError:
+        return False
+    if resolved.suffix.lower() != ".log":
+        return False
+    parent = resolved.parent
+    if parent.name.lower() != "cache":
+        return False
+    grandparent = parent.parent
+    if grandparent.name == ".tokenbouncer":
+        return True
+    # External workspace cache: ~/.tokenbouncer/workspaces/<hash>/cache/<id>.log
+    try:
+        home_tb = (Path.home() / ".tokenbouncer").resolve()
+        if resolved.is_relative_to(home_tb):
+            return True
+    except OSError:
+        pass
+    for env_name in ("TOKENBOUNCER_DIR", "TOKENBOUNCER_STATE_DIR"):
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            try:
+                env_dir = Path(env_val).expanduser().resolve()
+                if resolved.is_relative_to(env_dir):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def peek_target(
@@ -1081,63 +1497,86 @@ def peek_target(
     source_label = ""
     stats_root: Optional[Path] = None
 
+    hash_match = re.match(r"^#?([0-9a-fA-F]{6,16})$", clean_target)
+    explicit_hash_ref = clean_target.startswith("#") and hash_match is not None
+
     validated_cwd: Optional[str] = None
+    cwd_error: Optional[str] = None
     if cwd and cwd.strip():
         try:
             validated_cwd = str(resolve_workspace_root(cwd=cwd))
         except (PermissionError, ValueError) as exc:
-            logger.warning("Blocked bouncer_peek with disallowed cwd %r: %s", cwd, exc)
-            return f"🛡️ [Access Denied]: {exc}"
+            cwd_error = str(exc)
+            if not hash_match:
+                logger.warning("Blocked bouncer_peek with disallowed cwd %r: %s", cwd, exc)
+                return f"🛡️ [Access Denied]: {exc}"
 
-    # Check if target is a cached log hash
+    # Check if target is a cached log hash (works cold even from cwd=~ / outside repo root)
     is_hash = False
-    hash_match = re.match(r"^#?([0-9a-fA-F]{6,16})$", clean_target)
     if hash_match:
         hash_val = hash_match.group(1).lower()
         candidate_paths: List[Path] = []
         hash_cwd = validated_cwd
-        if hash_cwd is None:
+        if hash_cwd is None and cwd_error is None:
             try:
                 hash_cwd = str(resolve_workspace_root())
             except (PermissionError, ValueError) as exc:
-                logger.warning("Could not resolve workspace root during hash lookup #%s: %s", hash_val, exc)
+                logger.debug("Workspace root unavailable during cold hash lookup #%s: %s", hash_val, exc)
                 hash_cwd = None
 
         state_db = _get_state_db(hash_cwd)
 
-        # 1. Cross-cwd lookup via StateDB cached_logs table
-        try:
-            db_log_path = state_db.get_cached_log_path(hash_val)
-            if db_log_path:
-                candidate_paths.append(Path(db_log_path))
-        except Exception as exc:
-            logger.warning("Failed to query StateDB cached_logs for #%s: %s", hash_val, exc)
+        def _add_candidate(path_obj: Path) -> None:
+            if path_obj not in candidate_paths:
+                candidate_paths.append(path_obj)
 
-        if state_db is not GLOBAL_STATE_DB:
+        # 1. Cross-cwd lookup via workspace StateDB, GLOBAL_STATE_DB, and global ~/.tokenbouncer/state.db index
+        for db_inst in (state_db, GLOBAL_STATE_DB):
             try:
-                global_log_path = GLOBAL_STATE_DB.get_cached_log_path(hash_val)
-                if global_log_path:
-                    cand_global = Path(global_log_path)
-                    if cand_global not in candidate_paths:
-                        candidate_paths.append(cand_global)
+                db_log_path = db_inst.get_cached_log_path(hash_val)
+                if db_log_path:
+                    _add_candidate(Path(db_log_path))
             except Exception as exc:
-                logger.warning("Failed to query global StateDB cached_logs for #%s: %s", hash_val, exc)
+                logger.warning("Failed to query StateDB cached_logs for #%s: %s", hash_val, exc)
 
-        # 2. Local and external cache directories as fallback (side-effect-free, no mkdir required)
-        fallback_dirs: List[Path] = [get_tokenbouncer_dir(hash_cwd or cwd) / "cache"]
+        try:
+            home_db_path = (Path.home() / ".tokenbouncer" / "state.db").resolve()
+            if home_db_path.is_file():
+                home_log_path = StateDB(db_path=str(home_db_path)).get_cached_log_path(hash_val)
+                if home_log_path:
+                    _add_candidate(Path(home_log_path))
+        except Exception as exc:
+            logger.warning("Failed to query global home index for #%s: %s", hash_val, exc)
+
+        # 2. Local, global, and external workspace cache directories as side-effect-free fallbacks
+        fallback_dirs: List[Path] = []
+        try:
+            fallback_dirs.append(get_tokenbouncer_dir(hash_cwd) / "cache")
+        except Exception:
+            pass
         if hash_cwd is not None:
             fallback_dirs.append(Path(hash_cwd) / ".tokenbouncer" / "cache")
+        try:
+            home_tb = Path.home() / ".tokenbouncer"
+            fallback_dirs.append(home_tb / "cache")
+            ws_parent = home_tb / "workspaces"
+            if ws_parent.is_dir():
+                for ws_entry in ws_parent.iterdir():
+                    if ws_entry.is_dir():
+                        fallback_dirs.append(ws_entry / "cache")
+        except OSError:
+            pass
+
         for cache_dir in fallback_dirs:
-            cand = cache_dir / f"{hash_val}.log"
-            if cand not in candidate_paths:
-                candidate_paths.append(cand)
+            _add_candidate(cache_dir / f"{hash_val}.log")
 
         for log_candidate in candidate_paths:
-            if log_candidate.is_file():
+            if log_candidate.is_file() and _is_trusted_cache_log_path(log_candidate):
                 is_hash = True
                 source_label = f"Log Cache #{hash_val}"
-                if log_candidate.parent.name == "cache" and log_candidate.parent.parent.name == ".tokenbouncer":
-                    stats_root = log_candidate.parent.parent.parent
+                owning_tb_dir = log_candidate.parent.parent
+                if log_candidate.parent.name.lower() == "cache" and owning_tb_dir.name == ".tokenbouncer":
+                    stats_root = owning_tb_dir.parent
                 elif hash_cwd:
                     stats_root = Path(hash_cwd).resolve(strict=False)
                 try:
@@ -1145,11 +1584,29 @@ def peek_target(
                 except Exception as exc:
                     logger.warning("Failed to read cached log %s: %s", log_candidate, exc)
                     return f"❌ [TokenBouncer Peek Error: Failed to read cached log: {exc}]"
+                # Reset circuit breaker in both active DB and the owning workspace's DB
                 try:
                     state_db.reset_circuit_breaker(hash_id=hash_val, cwd=hash_cwd)
                 except Exception as exc:
                     logger.warning("Failed to reset circuit breaker for #%s: %s", hash_val, exc)
+                owning_db_file = owning_tb_dir / "state.db"
+                if owning_db_file.is_file():
+                    try:
+                        if owning_db_file.resolve() != Path(state_db.db_path).resolve():
+                            StateDB(db_path=str(owning_db_file)).reset_circuit_breaker(hash_id=hash_val)
+                    except Exception as exc:
+                        logger.warning("Failed to reset owning workspace circuit breaker for #%s: %s", hash_val, exc)
                 break
+
+    if not is_hash and explicit_hash_ref:
+        return (
+            f"❌ [TokenBouncer Peek: Log hash #{clean_target.lstrip('#')} not found in cache]\n"
+            f"The log may have rolled off the 50-file ring buffer. Re-run the command to regenerate."
+        )
+
+    if not is_hash and cwd_error is not None:
+        logger.warning("Blocked bouncer_peek with disallowed cwd %r: %s", cwd, cwd_error)
+        return f"🛡️ [Access Denied]: {cwd_error}"
 
     # If not a hash, validate workspace path boundary before opening any file
     if not is_hash:

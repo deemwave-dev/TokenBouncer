@@ -39,6 +39,17 @@ def _get_state_db(cwd: Optional[str] = None) -> StateDB:
 
 OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5-coder:3b"
+MAX_SCOUT_OUTPUT_BYTES = 24 * 1024  # 24,576 UTF-8 bytes
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate text to at most max_bytes valid UTF-8 bytes without splitting multibyte sequences."""
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 # Language mapping for tree-sitter-language-pack
 LANGUAGE_MAP = {
@@ -1961,13 +1972,23 @@ class LocalScout:
             lines_out.append(f"\nTotal: {total_scanned} files")
 
         body = "\n".join(lines_out)
+        dir_cap_suffix = '\n... [Scout output capped at 24 KB budget — pass query="..." to narrow]'
+        body_for_meter = body
+        if len(body.encode("utf-8", errors="replace")) > MAX_SCOUT_OUTPUT_BYTES:
+            body_for_meter = (
+                _truncate_utf8_bytes(
+                    body, max(0, MAX_SCOUT_OUTPUT_BYTES - len(dir_cap_suffix.encode("utf-8")))
+                ).rstrip()
+                + dir_cap_suffix
+            )
+
         est_raw_chars = max(len(body), total_scanned * 400)
         target_label = os.path.basename(resolved_path.rstrip("\\/")) or resolved_path
         receipt = "🛡️ [TokenBouncer: Output Verified]"
         try:
             meter_stat = GLOBAL_METER.record(
                 est_raw_chars,
-                len(body),
+                len(body_for_meter),
                 tool="bouncer_scout",
                 target=target_label,
                 cwd=root_str,
@@ -1975,7 +1996,19 @@ class LocalScout:
             receipt = meter_stat.get("receipt", receipt)
         except Exception as exc:
             logger.warning("Failed to record directory scout meter stats: %s", exc)
-        return f"{body}\n\n{receipt}"
+
+        footer = f"\n\n{receipt}"
+        full_output = f"{body}{footer}"
+        if len(full_output.encode("utf-8", errors="replace")) > MAX_SCOUT_OUTPUT_BYTES:
+            footer_bytes = len(footer.encode("utf-8", errors="replace"))
+            suffix_bytes = len(dir_cap_suffix.encode("utf-8"))
+            avail_body_bytes = max(0, MAX_SCOUT_OUTPUT_BYTES - footer_bytes)
+            if avail_body_bytes >= suffix_bytes:
+                capped_body = _truncate_utf8_bytes(body, avail_body_bytes - suffix_bytes).rstrip() + dir_cap_suffix
+                full_output = f"{capped_body}{footer}"
+            if len(full_output.encode("utf-8", errors="replace")) > MAX_SCOUT_OUTPUT_BYTES:
+                full_output = _truncate_utf8_bytes(full_output, MAX_SCOUT_OUTPUT_BYTES)
+        return full_output
 
     @staticmethod
     def _extract_glob_static_prefix(raw_path: str) -> str:
@@ -2123,14 +2156,30 @@ class LocalScout:
                 )
 
             # Step D: Multi-Scale AST Extraction
-            extracted_text, exports_summary = self.extractor.extract(
+            base_extracted_text, exports_summary = self.extractor.extract(
                 resolved_path,
                 raw_content,
                 scale=scale,
                 symbol=symbol
             )
-            if len(extracted_text) > 24_000:
-                extracted_text = extracted_text[:24_000].rstrip() + "\n... [Scout output capped at 24 KB budget — use bouncer_peek for targeted line slices]"
+            scale_label = "head_fallback" if self.extractor.last_used_fallback else scale.upper()
+            base_name = os.path.basename(resolved_path)
+            header = f"🔍 [TokenBouncer Scout: {scale_label} | {base_name}]\n"
+            footer_hint = f'\n[Need exact lines for Edit? Call bouncer_peek("{base_name}", lines="start-end")]'
+            scout_cap_suffix = "\n... [Scout output capped at 24 KB budget — use bouncer_peek for targeted line slices]"
+
+            # Pre-cap body conservatively for accurate metering before receipt is formatted
+            pre_overhead_bytes = (
+                len(header.encode("utf-8", errors="replace"))
+                + 1  # "\n" between header and extracted_text
+                + 2  # "\n\n" before receipt
+                + len(footer_hint.encode("utf-8", errors="replace"))
+            )
+            extracted_text = base_extracted_text
+            if len(base_extracted_text.encode("utf-8", errors="replace")) + pre_overhead_bytes > MAX_SCOUT_OUTPUT_BYTES:
+                suffix_bytes = len(scout_cap_suffix.encode("utf-8"))
+                prelim_budget = max(0, MAX_SCOUT_OUTPUT_BYTES - pre_overhead_bytes - suffix_bytes)
+                extracted_text = _truncate_utf8_bytes(base_extracted_text, prelim_budget).rstrip() + scout_cap_suffix
 
             # Update SQLite session_reads record passively (strict fail-open)
             try:
@@ -2146,7 +2195,7 @@ class LocalScout:
                     raw_chars,
                     chars_out,
                     tool="bouncer_scout",
-                    target=os.path.basename(resolved_path),
+                    target=base_name,
                     bytes_in=raw_bytes,
                     bytes_out=bytes_out,
                     cwd=str(effective_root),
@@ -2156,11 +2205,26 @@ class LocalScout:
             except Exception as exc:
                 logger.warning("Failed to record scout meter stats: %s", exc)
 
-            scale_label = "head_fallback" if self.extractor.last_used_fallback else scale.upper()
-            header = f"🔍 [TokenBouncer Scout: {scale_label} | {os.path.basename(resolved_path)}]\n"
-            footer = f"\n\n{receipt}\n[Need exact lines for Edit? Call bouncer_peek(\"{os.path.basename(resolved_path)}\", lines=\"start-end\")]"
+            footer = f"\n\n{receipt}{footer_hint}"
+            full_output = f"{header}\n{extracted_text}{footer}"
+            if len(full_output.encode("utf-8", errors="replace")) > MAX_SCOUT_OUTPUT_BYTES:
+                exact_overhead_bytes = (
+                    len(header.encode("utf-8", errors="replace"))
+                    + 1  # "\n" between header and body
+                    + len(footer.encode("utf-8", errors="replace"))
+                )
+                avail_body_bytes = max(0, MAX_SCOUT_OUTPUT_BYTES - exact_overhead_bytes)
+                suffix_bytes = len(scout_cap_suffix.encode("utf-8"))
+                if avail_body_bytes >= suffix_bytes:
+                    capped_body = (
+                        _truncate_utf8_bytes(base_extracted_text, avail_body_bytes - suffix_bytes).rstrip()
+                        + scout_cap_suffix
+                    )
+                    full_output = f"{header}\n{capped_body}{footer}"
+                if len(full_output.encode("utf-8", errors="replace")) > MAX_SCOUT_OUTPUT_BYTES:
+                    full_output = _truncate_utf8_bytes(full_output, MAX_SCOUT_OUTPUT_BYTES)
 
-            return f"{header}\n{extracted_text}{footer}"
+            return full_output
 
         except Exception as exc:
             logger.warning("Failed to scout file %s: %s", resolved_path, exc)

@@ -31,7 +31,8 @@ class VaultRecallEngine:
             if not is_obsidian_enabled():
                 return (
                     "ℹ️ [TokenBouncer Recall]: Obsidian vault recall is disabled by default (opt-in). "
-                    "Enable `obsidian.enabled` in `.tokenbouncer/config.json` (or pass `vault_dir`) to query notes."
+                    'Enable `"obsidian_enabled": true` in `~/.tokenbouncer/config.json` or `.tokenbouncer/config.json` '
+                    "(or set `TOKENBOUNCER_OBSIDIAN_ENABLED=1` / pass `vault_dir`) to query notes."
                 )
             resolved_vault = get_vault_path()
             if not resolved_vault:

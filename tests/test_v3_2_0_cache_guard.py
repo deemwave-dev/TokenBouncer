@@ -811,12 +811,14 @@ def test_diagnostics_checks_require_userpromptsubmit_hook(
     assert ok_reg_missing is False
     assert "UserPromptSubmit" in msg_reg_missing
 
-    # Adding UserPromptSubmit registration -> passes
+    # Adding all 5 hook registrations -> passes
     settings_file.write_text(
         json.dumps(
             {
                 "hooks": {
                     "PreToolUse": [{"matcher": "Bash", "hooks": []}],
+                    "PostToolUse": [{"matcher": "Bash", "hooks": []}],
+                    "PostToolUseFailure": [{"matcher": "Bash", "hooks": []}],
                     "PreCompact": [{"matcher": "*", "hooks": []}],
                     "UserPromptSubmit": [{"matcher": "*", "hooks": []}],
                 }
@@ -830,6 +832,8 @@ def test_diagnostics_checks_require_userpromptsubmit_hook(
 
     # Missing tokenbouncer_userpromptsubmit.py script -> fails
     (hooks_dir / "tokenbouncer_pretooluse.py").write_text("# stub\n", encoding="utf-8")
+    (hooks_dir / "tokenbouncer_posttooluse.py").write_text("# stub\n", encoding="utf-8")
+    (hooks_dir / "tokenbouncer_posttooluse_failure.py").write_text("# stub\n", encoding="utf-8")
     (hooks_dir / "tokenbouncer_precompact.py").write_text("# stub\n", encoding="utf-8")
     ok_scripts_missing, msg_scripts_missing = diagnostics_mod.check_hook_scripts()
     assert ok_scripts_missing is False

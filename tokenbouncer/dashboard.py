@@ -24,7 +24,7 @@ import sys
 import base64
 from pathlib import Path
 from datetime import datetime
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from tokenbouncer.meter import (
     sanitize_log_text,
     _global_stats_dir,
@@ -48,11 +48,20 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 def _get_banner_assets():
+    pkg_dir = Path(__file__).resolve().parent
     banner_dirs = [
-        Path(__file__).resolve().parent.parent / "assets" / "Banner",
+        pkg_dir / "assets" / "Banner",
+        pkg_dir.parent / "assets" / "Banner",
         get_project_root() / "assets" / "Banner",
     ]
     def _b64(filename: str, mime: str) -> str:
+        try:
+            from importlib import resources as importlib_resources
+            resource = importlib_resources.files("tokenbouncer").joinpath("assets", "Banner", filename)
+            if resource.is_file():
+                return f"data:{mime};base64,{base64.b64encode(resource.read_bytes()).decode('ascii')}"
+        except Exception as exc:
+            logger.debug("importlib.resources banner lookup fallback for %s: %s", filename, exc)
         for banner_dir in banner_dirs:
             p = banner_dir / filename
             if p.exists():
@@ -3737,13 +3746,18 @@ __CONTROLS_JS__
 </html>
 """
 
-def update_dashboard() -> str:
+def update_dashboard(output_dir: Optional[Path] = None) -> str:
     """Renders Dashboard.html and updates briefing queue."""
     tokenbouncer_dir = get_tokenbouncer_dir()
     project_root = get_project_root()
     stats_path = tokenbouncer_dir / "stats.json"
     queue_path = tokenbouncer_dir / "concierge_briefing_queue.json"
-    dashboard_path = project_root / "Dashboard.html"
+    if output_dir is not None:
+        out_root = Path(output_dir).expanduser().resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        dashboard_path = out_root / "Dashboard.html"
+    else:
+        dashboard_path = project_root / "Dashboard.html"
 
     # 1. Load Stats (prefer global cross-project stats when available)
     global_dir = _global_stats_dir()

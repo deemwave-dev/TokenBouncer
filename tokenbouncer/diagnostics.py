@@ -50,37 +50,74 @@ def check_claude_settings() -> Tuple[bool, str]:
         logger.warning("Failed to parse Claude settings %s: %s", settings_file, e)
         return False, f"Failed to parse settings.json: {e}"
 
+ALL_HOOK_EVENTS = (
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PreCompact",
+    "UserPromptSubmit",
+)
+ALL_HOOK_SCRIPTS = (
+    "tokenbouncer_pretooluse.py",
+    "tokenbouncer_posttooluse.py",
+    "tokenbouncer_posttooluse_failure.py",
+    "tokenbouncer_precompact.py",
+    "tokenbouncer_userpromptsubmit.py",
+)
+
+
+def _has_local_project_init() -> bool:
+    """Return True if the active workspace (or enclosing repo root) has a valid project-local `init`."""
+    try:
+        curr = Path.cwd().resolve()
+    except OSError:
+        return False
+    home = Path.home().resolve()
+    for candidate in (curr, *curr.parents):
+        if candidate == home:
+            break
+        if (candidate / ".tokenbouncer").is_dir() and (candidate / ".mcp.json").is_file():
+            return True
+        if (candidate / ".git").exists():
+            return (candidate / ".tokenbouncer").is_dir()
+    return False
+
+
 def check_hook_registrations() -> Tuple[bool, str]:
-    """Check 2: Verify PreToolUse, PreCompact, and UserPromptSubmit hooks are registered in settings.json."""
-    settings_file = Path.home() / ".claude" / "settings.json"
+    """Check 2: Verify all 5 Claude Code lifecycle hooks are registered in ~/.claude/settings.json."""
+    claude_dir = Path.home() / ".claude"
+    settings_file = claude_dir / "settings.json"
+    if not claude_dir.exists() and _has_local_project_init():
+        return (
+            True,
+            "Skipped (project-local init active; ~/.claude not present — run `tokenbouncer init --global` for global hooks)",
+        )
     if not settings_file.exists():
-        return False, "Missing ~/.claude/settings.json"
+        return False, "Missing ~/.claude/settings.json (run `tokenbouncer init --global` for global hooks)"
     try:
         data = json.loads(settings_file.read_text(encoding="utf-8"))
         hooks = data.get("hooks", {})
         missing = []
-        for h in ["PreToolUse", "PreCompact", "UserPromptSubmit"]:
+        for h in ALL_HOOK_EVENTS:
             if h not in hooks or not hooks[h]:
                 missing.append(h)
         if missing:
             return False, f"Missing hook registrations: {', '.join(missing)}"
-        return True, "PreToolUse, PreCompact & UserPromptSubmit hooks registered in settings.json"
+        return True, "All 5 hooks (PreToolUse, PostToolUse, PostToolUseFailure, PreCompact, UserPromptSubmit) registered"
     except Exception as e:
         logger.warning("Hook registration check error in %s: %s", settings_file, e)
         return False, f"Hook check error: {e}"
 
 def check_hook_scripts() -> Tuple[bool, str]:
-    """Check 3: Verify hook script files exist on disk."""
-    claude_hooks = Path.home() / ".claude" / "hooks"
-    req = [
-        "tokenbouncer_pretooluse.py",
-        "tokenbouncer_precompact.py",
-        "tokenbouncer_userpromptsubmit.py",
-    ]
-    missing = [f for f in req if not (claude_hooks / f).exists()]
+    """Check 3: Verify all 5 hook script files exist on disk."""
+    claude_dir = Path.home() / ".claude"
+    claude_hooks = claude_dir / "hooks"
+    if not claude_dir.exists() and _has_local_project_init():
+        return True, "Skipped (project-local init active; ~/.claude not present)"
+    missing = [f for f in ALL_HOOK_SCRIPTS if not (claude_hooks / f).exists()]
     if missing:
         return False, f"Missing hook scripts in {claude_hooks}: {', '.join(missing)}"
-    return True, "All hook scripts present and verified in ~/.claude/hooks/"
+    return True, "All 5 hook scripts present and verified in ~/.claude/hooks/"
 
 def check_state_db() -> Tuple[bool, str]:
     """Check 4: Verify SQLite StateDB exists and schema is intact."""
@@ -89,7 +126,7 @@ def check_state_db() -> Tuple[bool, str]:
         stats = GLOBAL_STATE_DB.get_session_stats("main")
         with GLOBAL_STATE_DB._get_connection() as conn:
             mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
-        return True, f"StateDB healthy (WAL mode: {mode}, active turns: {stats['turn_count']}/30)"
+        return True, f"StateDB healthy (WAL mode: {mode}, active turns: {stats['turn_count']})"
     except Exception as e:
         logger.warning("StateDB diagnostic check failed: %s", e)
         return False, f"StateDB error: {e}"

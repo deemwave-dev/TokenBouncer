@@ -28,7 +28,7 @@ from tokenbouncer.config import get_logger
 try:
     from tokenbouncer import __version__
 except ImportError:
-    __version__ = "3.2.3"
+    __version__ = "3.2.4"
 
 logger = get_logger(__name__)
 
@@ -41,13 +41,137 @@ if hasattr(sys.stderr, "reconfigure"):
 PACKAGE_ROOT = Path(__file__).resolve().parent
 PROJECT_ROOT = PACKAGE_ROOT.parent if (PACKAGE_ROOT.parent / "pyproject.toml").exists() else PACKAGE_ROOT
 RULES_TEMPLATE_PATH = PACKAGE_ROOT / "RULES_TEMPLATE.md"
-CONFIG_FILE_PATH = PROJECT_ROOT / ".tokenbouncer" / "config.json"
+CONFIG_FILE_PATH = Path.home() / ".tokenbouncer" / "config.json"
 
 PERMANENT_BIN_DIR = Path.home() / ".tokenbouncer" / "bin"
 PERMANENT_SERVER_PATH = PERMANENT_BIN_DIR / "tokenbouncer" / "server.py"
 
 RULES_START_MARKER = "<!-- TOKENBOUNCER:START -->"
 RULES_END_MARKER = "<!-- TOKENBOUNCER:END -->"
+
+
+def is_ephemeral_uvx_path(path_str: Optional[str]) -> bool:
+    """
+    Return True if path_str points inside an ephemeral uv/uvx cache environment
+    (e.g. ~/.cache/uv/archive-v0/..., %LOCALAPPDATA%/uv/cache/environments-v2/...,
+    ~/Library/Caches/uv/... or $UV_CACHE_DIR).
+    Permanent `uv tool install` paths (e.g. .../uv/tools/...) return False.
+    """
+    if not path_str:
+        return False
+
+    raw = str(path_str).strip()
+    if not raw:
+        return False
+
+    uv_cache_dir = os.environ.get("UV_CACHE_DIR", "").strip()
+    if uv_cache_dir:
+        try:
+            cache_norm = os.path.normcase(os.path.abspath(os.path.expanduser(uv_cache_dir))).rstrip("/\\")
+            path_norm = os.path.normcase(os.path.abspath(raw))
+            if path_norm == cache_norm or path_norm.startswith(cache_norm + os.sep):
+                return True
+        except OSError:
+            pass
+
+    normalized = raw.replace("\\", "/").lower()
+    segments = [seg for seg in normalized.split("/") if seg]
+
+    # Permanent `uv tool install` lives under uv/tools and must NOT be treated as ephemeral
+    for i in range(len(segments) - 1):
+        if segments[i] == "uv" and segments[i + 1] == "tools":
+            return False
+
+    for i in range(len(segments) - 1):
+        pair = (segments[i], segments[i + 1])
+        if pair in (("uv", "cache"), (".cache", "uv"), ("caches", "uv")):
+            return True
+
+    has_uv_marker = any(seg in ("uv", "uvx") for seg in segments)
+    if has_uv_marker:
+        for seg in segments:
+            if seg.startswith(("archive-v", "environments-v", "ephemeral")):
+                return True
+        if "uvx" in segments and any(seg in ("cache", "caches", ".cache", "tmp", "temp") for seg in segments):
+            return True
+
+    return False
+
+
+def is_running_in_ephemeral_uvx(
+    python_exe: Optional[str] = None,
+    argv0: Optional[str] = None,
+) -> bool:
+    """Return True if either the active interpreter or argv[0] resides in an ephemeral uv/uvx cache."""
+    exe = sys.executable if python_exe is None else python_exe
+    cmd0 = (sys.argv[0] if sys.argv else "") if argv0 is None else argv0
+    return is_ephemeral_uvx_path(exe) or is_ephemeral_uvx_path(cmd0)
+
+
+def _resolve_permanent_tokenbouncer_cli(argv0: Optional[str] = None) -> Optional[Path]:
+    """
+    Return the resolved permanent `tokenbouncer` console-script path from argv[0],
+    or None if argv[0] is missing, ephemeral (uv/uvx cache), or not an existing CLI executable.
+    On Windows, pip's distlib launcher sets sys.argv[0] without `.exe` (e.g.
+    `...\\Scripts\\tokenbouncer`), so we also probe `.exe`, `.cmd`, and `.bat`.
+    """
+    raw = (sys.argv[0] if sys.argv else "") if argv0 is None else argv0
+    if not raw:
+        return None
+    raw_str = str(raw).strip()
+    if not raw_str or is_ephemeral_uvx_path(raw_str):
+        return None
+    try:
+        p = Path(raw_str)
+        if p.stem.lower() != "tokenbouncer" or p.suffix.lower() not in ("", ".exe", ".cmd", ".bat"):
+            return None
+        candidates = [p]
+        if (sys.platform == "win32" or os.name == "nt") and not p.suffix:
+            candidates.extend(Path(f"{raw_str}{ext}") for ext in (".exe", ".cmd", ".bat"))
+        for cand in candidates:
+            if cand.is_file():
+                resolved = cand.resolve()
+                if not is_ephemeral_uvx_path(str(resolved)):
+                    return resolved
+    except OSError:
+        return None
+    return None
+
+
+def _argv0_is_permanent_tokenbouncer_cli() -> bool:
+    """Return True if invoked directly via a permanent tokenbouncer console script."""
+    return _resolve_permanent_tokenbouncer_cli() is not None
+
+
+def _build_mcp_server_entry(
+    python_exe: str,
+    vault_path: Optional[str] = None,
+    argv0: Optional[str] = None,
+) -> dict:
+    """
+    Build the MCP server manifest entry for tokenbouncer.
+    When running from an ephemeral uv/uvx cache path, emits a stable
+    `uvx --from tokenbouncer tokenbouncer serve` command instead of a volatile cache path.
+    """
+    env = {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+    }
+    if vault_path is not None:
+        env["BOUNCER_VAULT_PATH"] = vault_path
+
+    if is_running_in_ephemeral_uvx(python_exe, argv0=argv0):
+        return {
+            "command": "uvx",
+            "args": ["--from", "tokenbouncer", "tokenbouncer", "serve"],
+            "env": env,
+        }
+
+    return {
+        "command": python_exe,
+        "args": ["-X", "utf8", "-m", "tokenbouncer.server"],
+        "env": env,
+    }
 
 
 def _safe_load_json(path: Path) -> Tuple[Optional[dict], Optional[str]]:
@@ -176,7 +300,7 @@ def relocate_to_permanent_bin(dry_run: bool = False) -> Path:
         shutil.copytree(
             PACKAGE_ROOT,
             dst_pkg,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".tokenbouncer"),
         )
 
     # Copy optional asset directories if present
@@ -296,16 +420,17 @@ def find_or_create_vault(custom_vault: str = None, dry_run: bool = False, force_
 
 
 def save_config(vault_path: Path, dry_run: bool = False):
-    """Writes configuration to .tokenbouncer/config.json and ensures cache is ignored."""
-    config_dir = CONFIG_FILE_PATH.parent
-    config_file = CONFIG_FILE_PATH
+    """Writes global configuration to ~/.tokenbouncer/config.json and ensures cache is ignored."""
+    config_dir = Path.home() / ".tokenbouncer"
+    config_file = config_dir / "config.json"
 
     existing_cfg, err = _safe_load_json(config_file)
     if err:
         print(f"   • ⚠️ {err}. Skipping config update to prevent data loss.")
         return
 
-    payload = {
+    payload = dict(existing_cfg)
+    payload.update({
         "version": __version__,
         "vault_path": str(vault_path),
         "installed_at": Path(__file__).resolve().as_posix(),
@@ -315,7 +440,7 @@ def save_config(vault_path: Path, dry_run: bool = False):
         "ollama_enabled": bool(existing_cfg.get("ollama_enabled", False)),
         "band_enabled": bool(existing_cfg.get("band_enabled", False)),
         "auto_update": bool(existing_cfg.get("auto_update", False)),
-    }
+    })
 
     new_content = json.dumps(payload, indent=2) + "\n"
     if dry_run:
@@ -323,13 +448,14 @@ def save_config(vault_path: Path, dry_run: bool = False):
         return
 
     try:
+        config_dir.mkdir(parents=True, exist_ok=True)
         changed, _ = _write_text_with_conditional_backup(config_file, new_content, dry_run=False)
         if changed:
             print(f"   • ✅ Saved configuration to: {config_file}")
         else:
             print(f"   • ℹ️ Configuration already up-to-date: {config_file}")
 
-        # Ensure .tokenbouncer/.gitignore auto-ignores logs and cache
+        # Ensure ~/.tokenbouncer/.gitignore auto-ignores logs and cache
         gitignore_file = config_dir / ".gitignore"
         if not gitignore_file.exists():
             gitignore_file.write_text("# TokenBouncer Cache\nlogs/\ncache/\n", encoding="utf-8")
@@ -371,15 +497,7 @@ def inject_mcp_config(config_path: Path, python_exe: str, server_py: str = "", v
     if "mcpServers" not in existing_data or not isinstance(existing_data["mcpServers"], dict):
         existing_data["mcpServers"] = {}
 
-    tb_entry = {
-        "command": python_exe,
-        "args": ["-X", "utf8", "-m", "tokenbouncer.server"],
-        "env": {
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONUTF8": "1",
-            "BOUNCER_VAULT_PATH": vault_path
-        }
-    }
+    tb_entry = _build_mcp_server_entry(python_exe, vault_path=vault_path)
 
     existing_data["mcpServers"]["tokenbouncer"] = tb_entry
     new_content = json.dumps(existing_data, indent=2) + "\n"
@@ -439,12 +557,24 @@ def inject_claude_code_hooks(python_exe: str, dry_run: bool = False) -> str:
     """
     Configures native Claude Code PreToolUse, PostToolUse, PostToolUseFailure, PreCompact,
     and UserPromptSubmit hooks in ~/.claude/settings.json using compliant nested hooks schema.
-    - Aborts cleanly if `tokenbouncer` CLI is not found on PATH.
+    - Gracefully skips (with a clear warning) when running from an ephemeral uv/uvx cache
+      without a permanent `tokenbouncer` CLI on PATH.
+    - Aborts cleanly if `tokenbouncer` CLI is not found on PATH (non-uvx installs).
     - Aborts with zero writes/backups if settings.json contains malformed JSON.
     - Creates a UTC timestamped .bak.<UTC> backup ONLY when settings.json actually changes.
     - NEVER sets CLAUDE_AUTOCOMPACT_PCT_OVERRIDE / CLAUDE_CODE_AUTO_COMPACT_WINDOW or SessionStart.
     """
-    if shutil.which("tokenbouncer") is None:
+    which_cli = shutil.which("tokenbouncer")
+    has_permanent_which = bool(which_cli) and not is_ephemeral_uvx_path(which_cli)
+    resolved_argv0_cli = _resolve_permanent_tokenbouncer_cli()
+    has_permanent_cli = has_permanent_which or (resolved_argv0_cli is not None)
+
+    if not has_permanent_cli:
+        if is_running_in_ephemeral_uvx(python_exe):
+            return (
+                "⚠️ Skipped: running from ephemeral uvx cache without a permanent 'tokenbouncer' CLI on PATH. "
+                "For persistent Claude Code hooks, run `uv tool install tokenbouncer` or `pip install tokenbouncer`."
+            )
         return "Aborted: 'tokenbouncer' CLI not found on PATH. Install via pip before registering Claude Code hooks."
 
     home = Path.home()
@@ -842,26 +972,34 @@ def run_install(dry_run: bool = False, custom_vault: str = None, force_prompt: b
         print(f"   • ✅ Permanent Server    : {server_py}")
     print()
 
-    # 3. Pip install local CLI into active Python environment
+    # 3. Pip install local CLI into active Python environment (source checkouts only)
     if not dry_run:
-        print("📦 Installing TokenBouncer CLI into active Python environment:")
-        try:
-            pip_res = subprocess.run(
-                [python_exe, "-m", "pip", "install", "-e", str(PERMANENT_BIN_DIR)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=60,
+        print("📦 Checking TokenBouncer CLI installation:")
+        if (PERMANENT_BIN_DIR / "pyproject.toml").exists():
+            try:
+                pip_res = subprocess.run(
+                    [python_exe, "-m", "pip", "install", "-e", str(PERMANENT_BIN_DIR)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if pip_res.returncode == 0:
+                    print("   • ✅ CLI installed (`tokenbouncer` command on PATH)")
+                else:
+                    pip_err = (pip_res.stderr or pip_res.stdout or "").strip()
+                    logger.warning("pip install -e %s exited with %s: %s", PERMANENT_BIN_DIR, pip_res.returncode, pip_err[:200])
+                    print(f"   • ⚠️ Note on pip install: {pip_err[:150]}")
+            except Exception as e:
+                logger.warning("Could not run pip install with %s: %s", python_exe, e)
+                print(f"   • ⚠️ Could not run pip install: {e}")
+        else:
+            print("   • ℹ️ Installed from wheel/package; skipping editable source reinstall.")
+        if is_running_in_ephemeral_uvx(python_exe):
+            print(
+                "   • 💡 Running from ephemeral uvx cache. For a permanent install (and Claude Code hooks), "
+                "run `uv tool install tokenbouncer` or `pip install tokenbouncer`."
             )
-            if pip_res.returncode == 0:
-                print("   • ✅ CLI installed (`tokenbouncer` command on PATH)")
-            else:
-                pip_err = (pip_res.stderr or pip_res.stdout or "").strip()
-                logger.warning("pip install -e %s exited with %s: %s", PERMANENT_BIN_DIR, pip_res.returncode, pip_err[:200])
-                print(f"   • ⚠️ Note on pip install: {pip_err[:150]}")
-        except Exception as e:
-            logger.warning("Could not run pip install with %s: %s", python_exe, e)
-            print(f"   • ⚠️ Could not run pip install: {e}")
         print()
 
         # 3b. Verify target Python can actually import tokenbouncer BEFORE mutating any IDE configs, hooks, or rules
@@ -941,7 +1079,10 @@ def run_install(dry_run: bool = False, custom_vault: str = None, force_prompt: b
         print("📊 Updating Visual ROI Dashboard:")
         try:
             from tokenbouncer.dashboard import update_dashboard
-            dash_path = update_dashboard()
+            cwd_now = Path.cwd().resolve()
+            has_local_project = (cwd_now / ".git").exists() or (cwd_now / "pyproject.toml").exists()
+            dash_out_dir = None if has_local_project else (Path.home() / ".tokenbouncer")
+            dash_path = update_dashboard(output_dir=dash_out_dir) if dash_out_dir is not None else update_dashboard()
             print(f"   • ✅ Dashboard ready: file://{dash_path}")
         except Exception as e:
             print(f"   • ℹ️ Dashboard note: {e}")
@@ -951,7 +1092,12 @@ def run_install(dry_run: bool = False, custom_vault: str = None, force_prompt: b
         print("❌ Installation incomplete: Claude Code hook registration aborted.")
         return 1
 
-    # 11. Display loud restart banner
+    # 11. Display loud restart banner and clear Option B hook scope note
+    print(
+        "ℹ️  Global MCP tools are now active across all workspaces. "
+        "Claude Code Bash lifecycle hooks activate automatically in any repo initialized with "
+        "`tokenbouncer init` (or across all repos if you set `TOKENBOUNCER_ALL_PROJECTS=1`)."
+    )
     print_restart_banner()
     return 0
 
@@ -1040,18 +1186,12 @@ def init_project(
 
     # 3. Project MCP Manifest (.mcp.json) with conditional backup
     python_exe = sys.executable
+    ephemeral_uvx = is_running_in_ephemeral_uvx(python_exe)
 
     if "mcpServers" not in mcp_data or not isinstance(mcp_data["mcpServers"], dict):
         mcp_data["mcpServers"] = {}
 
-    mcp_data["mcpServers"]["tokenbouncer"] = {
-        "command": python_exe,
-        "args": ["-X", "utf8", "-m", "tokenbouncer.server"],
-        "env": {
-            "PYTHONIOENCODING": "utf-8",
-            "PYTHONUTF8": "1"
-        }
-    }
+    mcp_data["mcpServers"]["tokenbouncer"] = _build_mcp_server_entry(python_exe)
 
     mcp_content = json.dumps(mcp_data, indent=2) + "\n"
     changed, _ = _write_text_with_conditional_backup(mcp_json_file, mcp_content, dry_run=dry_run)
@@ -1061,6 +1201,11 @@ def init_project(
         print(f"   • Project MCP Manifest  : ✅ Configured {mcp_json_file} (Claude Code / Cursor ready)")
     else:
         print(f"   • Project MCP Manifest  : ℹ️ Already up-to-date: {mcp_json_file}")
+    if ephemeral_uvx:
+        print(
+            "   • 💡 uvx Notice          : Wrote stable `uvx --from tokenbouncer tokenbouncer serve` MCP command. "
+            "For permanent installs, run `uv tool install tokenbouncer` or `pip install tokenbouncer`."
+        )
 
     # 4. Project Rules (AGENTS.md) — single-scope default skips duplicate workspace rules when global rules exist
     agents_file = target / "AGENTS.md"
@@ -1098,7 +1243,8 @@ def init_project(
             print(f"   • Visual Dashboard      : ℹ️ {e}")
 
     print("=" * 70)
-    print("🎉 Workspace Initialized! Claude Code & Cursor will use TokenBouncer in this project.")
+    print("🎉 Workspace Initialized! Project-local MCP (.mcp.json) is ready with zero global edits.")
+    print("   Optional: run `tokenbouncer init --global` to also register global IDE MCP configs & Claude Code Bash hooks.")
     print("=" * 70)
     return 0
 

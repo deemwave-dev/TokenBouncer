@@ -47,6 +47,18 @@ def _resolve_templates_dir(cwd: Optional[str] = None) -> Path:
             return cand
     return pkg_dir / "templates"
 
+
+def _read_packaged_template(filename: str) -> Optional[str]:
+    """Read a template file from the installed tokenbouncer package via importlib.resources."""
+    try:
+        from importlib import resources as importlib_resources
+        resource = importlib_resources.files("tokenbouncer").joinpath("templates", filename)
+        if resource.is_file():
+            return resource.read_text(encoding="utf-8")
+    except Exception as exc:
+        logger.debug("importlib.resources template lookup fallback for %s: %s", filename, exc)
+    return None
+
 TEMPLATES_DIR = _resolve_templates_dir()
 OLLAMA_GENERATE_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5-coder:3b"
@@ -79,7 +91,7 @@ def resolve_vault_path(vault_dir: Optional[str] = None, cwd: Optional[str] = Non
 
 
 def _load_template(note_type: str, cwd: Optional[str] = None) -> str:
-    """Loads template from templates/ directory with fallback to adr.md."""
+    """Loads template from templates/ directory (or packaged resources) with fallback to adr.md."""
     templates_dir = _resolve_templates_dir(cwd)
     clean_type = note_type.lower().strip()
     target_file = templates_dir / f"{clean_type}.md"
@@ -90,6 +102,10 @@ def _load_template(note_type: str, cwd: Optional[str] = None) -> str:
         except Exception as exc:
             logger.debug("Failed to read template %s: %s", target_file, exc)
 
+    packaged_target = _read_packaged_template(f"{clean_type}.md")
+    if packaged_target is not None:
+        return packaged_target
+
     adr_file = templates_dir / "adr.md"
     if adr_file.exists():
         try:
@@ -97,6 +113,10 @@ def _load_template(note_type: str, cwd: Optional[str] = None) -> str:
                 return f.read()
         except Exception as exc:
             logger.debug("Failed to read fallback ADR template %s: %s", adr_file, exc)
+
+    packaged_adr = _read_packaged_template("adr.md")
+    if packaged_adr is not None:
+        return packaged_adr
 
     # Built-in minimal fallback
     return (
@@ -299,7 +319,8 @@ def log_decision(
     if not vault_dir and not is_obsidian_enabled(cwd):
         return (
             "ℹ️ [TokenBouncer ADR Skipped]: Obsidian/ADR vault logging is disabled by default (opt-in). "
-            "Enable `obsidian.enabled` in `.tokenbouncer/config.json` (or pass `vault_dir`) to log decision records."
+            'Enable `"obsidian_enabled": true` in `~/.tokenbouncer/config.json` or `.tokenbouncer/config.json` '
+            "(or set `TOKENBOUNCER_OBSIDIAN_ENABLED=1` / pass `vault_dir`) to log decision records."
         )
 
     # Normalize backwards-compatible arguments if provided

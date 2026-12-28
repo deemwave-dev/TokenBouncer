@@ -1,4 +1,4 @@
-# 🛡️ TokenBouncer Contract (v3.2.3 — Universal Default-First Routing)
+# 🛡️ TokenBouncer Contract (v3.2.4 — Universal Default-First Routing)
 
 AI coding agents operating in this workspace across host editors (Antigravity, Claude Code, Cursor, Windsurf, Cline) can use these collaborative **Default-First** guidelines to keep context lean and avoid failure loops:
 

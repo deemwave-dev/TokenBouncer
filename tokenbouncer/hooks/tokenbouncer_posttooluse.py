@@ -33,12 +33,15 @@ except ImportError as exc:
     logger.warning("Could not import tokenbouncer.config.get_logger: %s", exc)
 
 try:
-    from tokenbouncer.meter import is_tokenbouncer_disabled
+    from tokenbouncer.meter import is_tokenbouncer_disabled, sanitize_secrets
 except ImportError as exc:
     logger.warning("Could not import is_tokenbouncer_disabled: %s", exc)
 
     def is_tokenbouncer_disabled(prompt_text=None):
         return False
+
+    def sanitize_secrets(text: str) -> str:
+        return text
 
 try:
     from tokenbouncer.hooks.tokenbouncer_pretooluse import is_tokenbouncer_project
@@ -187,6 +190,7 @@ def main() -> int:
 
         raw_output = _extract_output_text(data)
         original_stderr, original_interrupted, original_is_image = _extract_response_metadata(data)
+        sanitized_cmd = sanitize_secrets(command)
         effective_cwd = cwd or None
 
         with _with_cwd(cwd):
@@ -194,7 +198,7 @@ def main() -> int:
             try:
                 from tokenbouncer.state_db import StateDB
                 StateDB(cwd=effective_cwd).reset_circuit_breaker(
-                    command=command, session_id=session_id, cwd=effective_cwd
+                    command=sanitized_cmd, session_id=session_id, cwd=effective_cwd
                 )
             except Exception as exc:
                 logger.warning("PostToolUse circuit breaker reset failed: %s", exc)
@@ -212,7 +216,7 @@ def main() -> int:
             try:
                 from tokenbouncer.cli_interceptor import cache_command_output
                 hash_id, log_path = cache_command_output(
-                    command, raw_output, exit_code=0, cwd=effective_cwd
+                    sanitized_cmd, raw_output, exit_code=0, cwd=effective_cwd
                 )
             except Exception as exc:
                 logger.warning("PostToolUse cache_command_output failed: %s", exc)
@@ -220,13 +224,13 @@ def main() -> int:
             if log_path is None:
                 logger.warning(
                     "PostToolUse failed to cache full log for %r; passing original output through unchanged",
-                    command,
+                    sanitized_cmd,
                 )
                 return 0
 
             try:
                 from tokenbouncer.state_db import StateDB
-                StateDB(cwd=effective_cwd).record_cached_log(hash_id, str(log_path), command)
+                StateDB(cwd=effective_cwd).record_cached_log(hash_id, str(log_path), sanitized_cmd)
             except Exception as exc:
                 logger.warning("PostToolUse record_cached_log failed: %s", exc)
 

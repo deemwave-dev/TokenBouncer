@@ -1,4 +1,4 @@
-# 🛡️ TokenBouncer v3.2.3
+# 🛡️ TokenBouncer v3.2.4
 
 > **Local Context Protection, Loop Guard & Workspace Bouncer for AI Coding Agents**
 
@@ -11,7 +11,7 @@ AI coding agents act like hyperactive interns with your credit card—reading th
 
 ![TokenBouncer Dashboard Preview](https://raw.githubusercontent.com/deemwave-dev/TokenBouncer/main/assets/dashboard-preview.png)
 
-TokenBouncer v3.2.3 is built to **cooperate with your editor and agent**, not fight them:
+TokenBouncer v3.2.4 is built to **cooperate with your editor and agent**, not fight them:
 
 - **Default-first MCP routing without lockouts:** Native editor tools (`Bash`, `Read`, `Grep`) remain available for dev servers, small files, and fallback—TokenBouncer never locks you out.
 - **Zero lost logs (even on timeouts):** Full command outputs (including partial stdout/stderr captured on `TimeoutExpired`) are sanitized of plaintext secrets and saved locally under `.tokenbouncer/cache/<hash>.log` (50-file ring buffer) one `#<hash>` lookup away.
@@ -34,12 +34,14 @@ TokenBouncer v3.2.3 is built to **cooperate with your editor and agent**, not fi
 
 ### 1. Install
 
-Install from PyPI (or run directly with `uvx`):
+For a **permanent install** (recommended for fast startup, `tokenbouncer check`, and Claude Code hooks), install with `uv tool` or `pip`:
 
 ```bash
+uv tool install tokenbouncer
+# or
 pip install tokenbouncer
 
-# Or zero-install initialize via uvx
+# Or try zero-install per-project init via uvx (writes a stable `uvx --from tokenbouncer tokenbouncer serve` MCP entry)
 uvx tokenbouncer init
 ```
 
@@ -53,11 +55,11 @@ pip install -e .
 
 ### 2. Initialize Your Setup
 
-Choose **per-project setup** or **global cross-IDE setup** depending on your workflow:
+Choose **Option A** (standalone per-project setup) or **Option B** (global cross-IDE setup) — each works cleanly and independently:
 
-#### Option A: Claude Code / Per-Project Local Setup (`tokenbouncer init`)
+#### Option A: Per-Project Local Setup (`tokenbouncer init`)
 
-Configures workspace `.mcp.json`, local `.tokenbouncer/` state, stealth `.git/info/exclude` entries, and project `AGENTS.md` rules:
+Standalone per-project MCP setup with **zero global side effects** (never touches `~/.claude/` or other global IDE configs). Configures workspace `.mcp.json`, local `.tokenbouncer/` state, stealth `.git/info/exclude` entries, and project `AGENTS.md` rules (skipped if global rules are already active). `tokenbouncer check` passes cleanly in a project-local workspace without `~/.claude`:
 
 ```bash
 # Initialize TokenBouncer in the current project workspace
@@ -70,13 +72,16 @@ tokenbouncer init --dry-run
 tokenbouncer init --shared
 ```
 
-#### Option B: Cursor / Windsurf / Antigravity / Global Setup (`tokenbouncer init --global`)
+#### Option B: Global Cross-IDE Setup (`tokenbouncer init --global`)
 
-Relocates the runtime to `~/.tokenbouncer/bin`, configures global IDE MCP manifests, registers Claude Code lifecycle hooks, and installs single-scope global rules:
+Works from any directory (including `$HOME` or `%TEMP%`). Relocates the runtime to `~/.tokenbouncer/bin`, writes global config to `~/.tokenbouncer/config.json`, configures global IDE MCP manifests (Claude Code, Cursor, Windsurf, Antigravity, Cline/Roo), registers all 5 Claude Code lifecycle hooks in `~/.claude/settings.json`, and installs single-scope global rules:
 
 ```bash
 tokenbouncer init --global
 ```
+
+- **Global MCP tools** (`bouncer_run`, `bouncer_scout`, `bouncer_peek`) work immediately across **every** repo with zero per-repo setup (storing state externally under `~/.tokenbouncer/workspaces/<hash>/`).
+- **Claude Code `Bash` lifecycle hooks** stay polite by default and activate automatically in any repo you opt in with `tokenbouncer init` (or across all repos if you export `TOKENBOUNCER_ALL_PROJECTS=1`).
 
 ### 3. Open Your Live Dashboard
 
@@ -90,7 +95,7 @@ This regenerates `Dashboard.html` from your local stats, opens it automatically 
 
 ---
 
-## Core v3.2.3 Architecture & Capabilities
+## Core v3.2.4 Architecture & Capabilities
 
 ### 1. Lean 3-Tool MCP Surface
 
@@ -148,8 +153,8 @@ Long coding threads can silently burn tokens in two ways: resuming a large threa
 ### 4. Workspace Path Jailing, Secret Hygiene & Security Scope
 
 - **Workspace Guardrail (Not an OS/VM Sandbox):** `bouncer_run` and TokenBouncer's path/argument filters are **cooperative workspace guardrails for context protection and accidental secret/loop prevention—NOT an OS, container, or VM security sandbox**. Approved commands execute as your local OS user (`shell=False`, `stdin=DEVNULL`); always run untrusted or adversarial code inside an isolated container or VM sandbox and keep `bouncer_run` on **per-call approval** in your MCP client/IDE.
-- **Path Jailing & Expanded Secret Denylist:** `bouncer_peek` and `bouncer_scout` are jailed to the resolved workspace root and `.tokenbouncer/cache/`. Directory traversal (`..`), escaping symlinks, and common secret paths (`*.env`, `*.env.*`, `.envrc`, `credentials.json`, `*.pem`, `*.key`, `secrets.yaml`, `secrets.yml`, `.netrc`, `.ssh`, `.aws`, `.git/config`, with `.env.example` allowed) are blocked at the boundary—and `bouncer_run` blocks CLI bypasses like `git diff --no-index` targeting denied files as well as Windows `.cmd`/`.bat` shell metacharacter injection (`&`, `&&`, `|`, `^`).
-- **Pre-Cache Secret Sanitization:** High-entropy tokens, Basic Auth URLs, key-value credentials, and PEM private key blocks are redacted *before* logs are written to `.tokenbouncer/cache/<hash>.log` or SQLite.
+- **Path Jailing & Cooperative Command Guardrails:** `bouncer_peek` and `bouncer_scout` are jailed to the resolved workspace root and `.tokenbouncer/cache/`. Directory traversal (`..`), escaping symlinks, and common secret paths (`*.env`, `*.env.*`, `.envrc`, `credentials.json`, `*.pem`, `*.key`, `secrets.yaml`, `secrets.yml`, `.netrc`, `.ssh`, `.aws`, `.git/config`, with `.env.example` allowed) are blocked at the boundary. `bouncer_run` also applies cooperative CLI guardrails rejecting `cmd /c` / `cmd /k`, `git grep --no-index`, `git diff --no-index` targeting denied files, sensitive git pathspec globs (`*.env`, `.env*`, `*secret*`, `*credential*`, `*.pem`, `*.key`, `id_rsa*`), non-git parent traversal (`../` / `..\`), and Windows `.cmd`/`.bat` metacharacters including `!VAR!` delayed expansion.
+- **Pre-Cache Secret Sanitization:** High-entropy tokens, HTTP(S) Basic Auth URLs, database & message-broker URIs (`postgresql://`, `postgres://`, `mysql://`, `redis://`, `rediss://`, `mongodb://`, `mongodb+srv://`, `amqp://`, `amqps://`, including special-character and multi-`@` passwords), key-value credentials, and PEM private key blocks are redacted *before* logs are written to `.tokenbouncer/cache/<hash>.log` or SQLite.
 - **Strict Fail-Open:** If SQLite is locked or `.tokenbouncer/cache/` is read-only or unwritable, TokenBouncer never crashes your workflow—it falls back cleanly and returns the command output and exact exit code.
 
 ### 5. Safe, Non-Destructive Installer & Low-Tax Rules
