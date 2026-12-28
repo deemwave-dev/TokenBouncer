@@ -2916,15 +2916,17 @@ function drawCommandCard(ctx, x, y, w, h) {
   ctx.fillStyle = '#38bdf8';
   ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
   ctx.textAlign = 'left';
-  ctx.fillText("🎮 RUN:", x + 12, y + 20);
+  ctx.fillText("🎮 INSTALL:", x + 12, y + 18);
 
+  const installCmd = "pip install git+https://github.com/deemwave-dev/TokenBouncer.git";
   ctx.fillStyle = '#fef08a';
-  ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-  ctx.fillText("uvx tokenbouncer init", x + 12, y + 42);
+  ctx.font = 'bold 7.6px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+  ctx.fillText(installCmd.slice(0, 35), x + 12, y + 34);
+  ctx.fillText(installCmd.slice(35), x + 12, y + 46);
 
   ctx.fillStyle = '#e2e8f0';
   ctx.font = 'bold 7.5px ui-monospace, monospace';
-  ctx.fillText("GET IT: github.com/deemwave-", x + 12, y + 62);
+  ctx.fillText("GET IT: github.com/deemwave-", x + 12, y + 63);
   ctx.fillText("dev/TokenBouncer", x + 12, y + 74);
 
   ctx.fillStyle = '#fbbf24';
@@ -3249,7 +3251,7 @@ window.applyLiveStats = function(data) {
   const newBlockedLoops = data.blocked_loops || 0;
   const newTimeSavedSeconds = data.est_time_saved_seconds != null
     ? data.est_time_saved_seconds
-    : (newCalls * 15 + newBlockedLoops * 120);
+    : (Math.floor((newTokens * 2) / 1000) + newBlockedLoops * 60);
   const newEff = computePeakEfficiency(data, newTokens);
   const events = Array.isArray(data.recent_events) ? data.recent_events : [];
   const firstEv = events[0] || {};
@@ -3604,7 +3606,7 @@ __CSS__
       <div class="kpi-card kpi-amber">
         <div class="kpi-label">⏱️ Est. Time Saved</div>
         <div id="kpiTimeSaved" class="kpi-value" style="color: #fbbf24;">__EST_TIME_SAVED__</div>
-        <div class="kpi-subtext">est. wall-clock time (~15s/call + ~2m/blocked loop)</div>
+        <div class="kpi-subtext">est. wall-clock time (~2s/1k deduped tokens + ~1m/blocked loop)</div>
       </div>
     </div>
 
@@ -3766,7 +3768,7 @@ def update_dashboard() -> str:
     est_time_saved_seconds = int(
         stats.get(
             "est_time_saved_seconds",
-            calculate_est_time_saved_seconds(lifetime_calls, blocked_loops),
+            calculate_est_time_saved_seconds(lifetime_tokens, blocked_loops),
         )
     )
     est_time_saved_formatted = format_time_saved(est_time_saved_seconds)

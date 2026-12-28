@@ -57,6 +57,7 @@ def get_staged_files() -> list:
     try:
         res = subprocess.run(
             ["git", "diff", "--cached", "--name-only", "--diff-filter=ACM"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=True
@@ -77,7 +78,7 @@ def _forbidden_violation(norm_path: str) -> Optional[str]:
 def _git_blob(spec: str) -> Optional[str]:
     """Reads a blob from git (':path' = staged index, 'sha:path' = commit) so we audit what is actually committed/pushed."""
     try:
-        res = subprocess.run(["git", "show", spec], capture_output=True, check=True)
+        res = subprocess.run(["git", "show", spec], stdin=subprocess.DEVNULL, capture_output=True, check=True)
         return res.stdout.decode("utf-8", errors="ignore")
     except Exception as exc:
         logger.warning("Failed to read git blob %s: %s", spec, exc)
@@ -151,6 +152,7 @@ def get_range_files(base: str, head: str) -> list:
     try:
         res = subprocess.run(
             ["git", "diff", "--name-only", "--diff-filter=ACMR", base, head],
+            stdin=subprocess.DEVNULL,
             capture_output=True, text=True, check=True
         )
         return [f.strip() for f in res.stdout.splitlines() if f.strip()]

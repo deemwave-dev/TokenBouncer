@@ -1785,7 +1785,10 @@ class TreeSitterExtractor:
             out.append(f"### Structural Overview [L1-{total_lines}] (Total lines: {total_lines})")
             out.append(f"### Preview [L1-{preview_end}]")
             for l_num in range(1, preview_end + 1):
-                out.append(f"{l_num}: {lines[l_num - 1].rstrip()}")
+                raw_ln = lines[l_num - 1].rstrip()
+                if len(raw_ln) > 300:
+                    raw_ln = raw_ln[:300] + "… [truncated]"
+                out.append(f"{l_num}: {raw_ln}")
             if total_lines > preview_end:
                 out.append(f"... ({total_lines - preview_end} more lines; use bouncer_peek for specific ranges)")
 
@@ -2108,6 +2111,7 @@ class LocalScout:
                         bytes_in=raw_bytes,
                         bytes_out=raw_bytes,
                         cwd=str(effective_root),
+                        file_key=resolved_path,
                     )
                     receipt = meter_stat.get("receipt", receipt)
                 except Exception as exc:
@@ -2125,6 +2129,8 @@ class LocalScout:
                 scale=scale,
                 symbol=symbol
             )
+            if len(extracted_text) > 24_000:
+                extracted_text = extracted_text[:24_000].rstrip() + "\n... [Scout output capped at 24 KB budget — use bouncer_peek for targeted line slices]"
 
             # Update SQLite session_reads record passively (strict fail-open)
             try:
@@ -2144,6 +2150,7 @@ class LocalScout:
                     bytes_in=raw_bytes,
                     bytes_out=bytes_out,
                     cwd=str(effective_root),
+                    file_key=resolved_path,
                 )
                 receipt = meter_stat.get("receipt", receipt)
             except Exception as exc:

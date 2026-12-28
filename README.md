@@ -1,4 +1,4 @@
-# 🛡️ TokenBouncer v3.2.1
+# 🛡️ TokenBouncer v3.2.2
 
 > **Local Context Protection, Loop Guard & Workspace Bouncer for AI Coding Agents**
 
@@ -6,14 +6,14 @@
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-emerald.svg)](https://python.org)
 [![CI](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml/badge.svg)](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml)
 
-AI coding agents act like hyperactive interns with your credit card—reading thousand-line files top-to-bottom, looping on the exact same error while editing the wrong code until your quota dies, and poking into `.env` files. **TokenBouncer** sits locally at the door as a **zero-LLM, zero-daemon bouncer**: it strips log and file noise before it hits your context window (while keeping full logs saved locally one lookup away), stops retry and same-error thrash loops early before Attempt 3, and blocks `.env`/secret files at the workspace boundary.
+AI coding agents act like hyperactive interns with your credit card—reading thousand-line files top-to-bottom, looping on the exact same error while editing the wrong code until your quota dies, and poking into `.env` files. **TokenBouncer** sits locally at the door as a **zero-LLM, zero-daemon bouncer**: it strips log and file noise before it hits your context window (while keeping sanitized logs saved locally one lookup away), stops untouched retry loops and cross-edit same-error thrash loops early, and blocks `.env`/secret files at the workspace boundary.
 
 ![TokenBouncer Dashboard Preview](assets/dashboard-preview.png)
 
-TokenBouncer v3.2.1 is built to **cooperate with your editor and agent**, not fight them:
+TokenBouncer v3.2.2 is built to **cooperate with your editor and agent**, not fight them:
 
 - **Default-first MCP routing without lockouts:** Native editor tools (`Bash`, `Read`, `Grep`) remain available for dev servers, small files, and fallback—TokenBouncer never locks you out.
-- **Zero lost logs:** Full untruncated command outputs are always saved locally under `.tokenbouncer/cache/<hash>.log` (50-file ring buffer) one `#<hash>` lookup away.
+- **Zero lost logs (even on timeouts):** Full command outputs (including partial stdout/stderr captured on `TimeoutExpired`) are sanitized of plaintext secrets and saved locally under `.tokenbouncer/cache/<hash>.log` (50-file ring buffer) one `#<hash>` lookup away.
 - **Strict fail-open reliability:** If local SQLite state or `.tokenbouncer/cache/` is locked or read-only, TokenBouncer falls back cleanly and returns the raw output and exact exit code.
 - **Zero bloat by default:** Optional extras (Obsidian vault, local Ollama, desktop floating band, background update notices) stay disabled unless you opt in.
 
@@ -24,7 +24,7 @@ TokenBouncer v3.2.1 is built to **cooperate with your editor and agent**, not fi
 | Host Environment | Integration Mechanism | Status |
 | :--- | :--- | :--- |
 | **Google Antigravity (Windows)** | MCP routing via rules | **Daily Driver / Battle-Tested** |
-| **Claude Code CLI** | MCP + Lifecycle Hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `UserPromptSubmit`) | **MCP + Lifecycle Hooks Implemented & CI-Tested (Community Beta)** |
+| **Claude Code CLI** | MCP + Lifecycle Hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PreCompact`, `UserPromptSubmit`) | **MCP Cross-Platform; Lifecycle Hooks target `Bash` (PowerShell hook support on roadmap)** |
 | **Cursor / Windsurf (macOS & Linux)** | MCP server + rules | **MCP Implemented & CI-Tested (Community Beta)** |
 
 ---
@@ -86,7 +86,7 @@ This regenerates `Dashboard.html` from your local stats, opens it automatically 
 
 ---
 
-## Core v3.2.1 Architecture & Capabilities
+## Core v3.2.2 Architecture & Capabilities
 
 ### 1. Lean 3-Tool MCP Surface
 
@@ -95,15 +95,15 @@ TokenBouncer registers only **3 core MCP tools** by default to keep fixed prompt
 | MCP Tool | Purpose |
 | :--- | :--- |
 | **`bouncer_scout`** | Multi-scale structural code inspection (`scale="map"`, `scale="structural"`, or `symbol="Class.method"`) using Python's native `ast` module and Tree-sitter grammars—with an honest `head_fallback` preview when a native grammar is unavailable—plus deterministic directory and glob discovery. |
-| **`bouncer_peek`** | Bounded file inspection supporting single slices (`lines=[start, end]`, up to 120 lines), multi-slice reads (`lines=[[s1, e1], [s2, e2]]`, up to 4 sections / 180 lines total in one call), fast regex/substring `grep` matches (±2 lines of context), and cross-working-directory `#<hash>` log lookups via SQLite. |
-| **`bouncer_run`** | Direct `shell=False` command execution that preserves exact exit codes and quoted arguments with zero Windows PowerShell argument mangling. Applies command-aware output pruning: anchored failure summaries for test runners (`pytest`, `jest`, `vitest`, `cargo`, `go`, `mvn`, `gradle`) and clean head+tail truncation for non-test outputs over 150 lines. Configurable timeout via `TOKENBOUNCER_TIMEOUT` or `--timeout` (default: `600s`). |
+| **`bouncer_peek`** | Bounded file inspection supporting single slices (`lines=[start, end]`, up to 120 lines), multi-slice reads (`lines=[[s1, e1], [s2, e2]]`, up to 4 sections / 180 lines total in one call), fast regex/substring `grep` matches (±2 lines of context), strict per-line and total byte caps, and cross-working-directory `#<hash>` log lookups via SQLite. |
+| **`bouncer_run`** | Direct `shell=False`, `stdin=DEVNULL` command execution that isolates MCP JSON-RPC `stdin` and preserves exact exit codes and quoted arguments. Applies command-aware output pruning with strict per-line/byte ceilings: preserves `pytest` assertions (`>`, `assert`, `E   `) and core traceback frames on failure, anchored summaries on pass, and partial output logs on timeout (`exit 124`). Configurable timeout via `TOKENBOUNCER_TIMEOUT` or `--timeout` (default: `600s`). |
 
 ### 2. Pre-Execution 3-Strike Circuit Breaker & Same-Error Thrash Guard
 
-TokenBouncer tracks normalized command/error signatures and working-tree edit fingerprints in a local SQLite database (`.tokenbouncer/state.db`) to stop two distinct failure loops **before spawning Attempt 3**:
+TokenBouncer tracks normalized command/error signatures and working-tree fingerprints (`git status`, `git diff`, plus **untracked file content hashes**) in a local SQLite database (`.tokenbouncer/state.db`) to stop two distinct failure loops pre-execution:
 
-- **Classic 3-Strike Repeat Breaker:** Halts untouched repeat executions when an agent re-runs the exact same failing command without modifying code or inspecting the cached log.
-- **Same-Error Thrash Guard:** Tracks working-tree `git diff` fingerprints alongside jitter-stripped error signatures (stripping timestamps, PIDs, memory addresses, durations, and temp paths). If an agent makes blind file edits that still produce the exact same normalized error **3 consecutive times**, TokenBouncer halts before spawning Attempt 3. The counter resets automatically as soon as an edit changes the error signature or passes.
+- **Classic 3-Strike Repeat Breaker:** When a failing command is re-run **without any workspace file edits**, halts pre-execution **before spawning Attempt 3** (after 2 consecutive identical failures on an untouched worktree).
+- **Same-Error Thrash Guard:** Tracks tracked and untracked file content fingerprints alongside jitter-stripped error signatures (stripping timestamps, PIDs, memory addresses, durations, and temp paths). Editing code after 2 identical failures **allows Attempt 3 to run** so a genuinely valid fix can execute and clear strikes on pass; if blind edits still produce the **exact same normalized error 3 consecutive times**, TokenBouncer halts pre-execution **before spawning Attempt 4**. The counter resets automatically whenever an edit changes the error signature or passes.
 
 Pre-execution halting protects all execution paths:
 
@@ -117,9 +117,11 @@ Inspecting the cached failure log (`bouncer_peek(target="#<hash>")`) or running 
 
 TokenBouncer registers five lightweight hooks in `~/.claude/settings.json` without overriding permission prompts or altering `CLAUDE_AUTOCOMPACT_*` settings (and never registers `SessionStart` hooks):
 
-- **`PreToolUse`**: Never rewrites your `Bash` commands by default. Only blocks Strike >= 3 and Same-Error Thrash loops (exit code `2` with actionable `stderr` guidance). An opt-in `--wrap-test-runners` flag verifies `tokenbouncer` is on `PATH` and automatically skips any command containing shell operators (`&&`, `||`, `;`, `|`, `>`, `<`, `\n`, `$()`, or backticks).
-- **`PostToolUse`**: Compresses passing `Bash` outputs exceeding 120 lines via `updatedToolOutput` while caching the full untruncated log to `.tokenbouncer/cache/<hash>.log`.
-- **`PostToolUseFailure`**: Silently records failure strikes and caches full logs with zero extra tokens injected into context on Strikes 1–2.
+> **Shell Note:** Claude Code lifecycle hooks currently target Claude Code's `Bash` tool (`matcher: "Bash"`). Native Windows PowerShell hook interception is on the roadmap; on Windows, the 3 MCP tools (`bouncer_run`, `bouncer_scout`, `bouncer_peek`) provide full cross-platform protection today.
+
+- **`PreToolUse`**: Never rewrites your `Bash` commands by default. Enforces both the untouched 3-Strike Repeat Breaker (before Strike 3) and the Same-Error Thrash Guard (before Attempt 4 after 3 consecutive identical errors across edits) via exit code `2` with actionable `stderr` guidance. An opt-in `--wrap-test-runners` flag verifies `tokenbouncer` is on `PATH` and automatically skips any command containing shell operators (`&`, `&&`, `||`, `;`, `|`, `^`, `>`, `<`, `\n`, `$()`, or backticks).
+- **`PostToolUse`**: Compresses passing `Bash` outputs exceeding 120 lines or 16 KB via `updatedToolOutput` while caching the secret-sanitized log to `.tokenbouncer/cache/<hash>.log`.
+- **`PostToolUseFailure`**: Silently records failure strikes and caches secret-sanitized error logs with zero extra tokens injected into context on initial failures.
 - **`PreCompact`**: Writes a compact handoff scratchpad (`.tokenbouncer/session_state.md`) before context compaction.
 - **`UserPromptSubmit`**: Runs the Pre-Flight Cache & Thread Guard inside opted-in repos (zero disk writes outside opted-in repos), tracking per-session turns and idle time and injecting a compact cold-cache or marathon-session reminder via nested `hookSpecificOutput` without blocking prompt submission.
 
@@ -139,11 +141,12 @@ Long coding threads can silently burn tokens in two ways: resuming a large threa
 | `cache_cold_min_tokens` | — | `35000` | Minimum estimated context tokens before an idle session triggers a cold-cache reminder (even on low-turn threads). |
 | `marathon_turn_limit` | — | `40` | Turn count at which a marathon-session reminder fires (repeats every 20 turns afterward to avoid spam). |
 
-### 4. Workspace Path Jailing & Strict Fail-Open
+### 4. Workspace Path Jailing, Secret Hygiene & Security Scope
 
-- **Path Jailing:** `bouncer_peek` and `bouncer_scout` are jailed to the resolved workspace root and `.tokenbouncer/cache/`. Directory traversal (`..`), symlinks escaping the workspace, and sensitive paths (`.env`, `.ssh`, `.aws`, `.git/config`) are blocked at the boundary.
-- **Per-Call Approval for Command Execution:** Keep `bouncer_run` on **per-call approval** in your MCP client/IDE—do **not** blanket auto-approve `bouncer_run` (or any shell/command execution tool).
-- **Strict Fail-Open:** If SQLite is locked or `.tokenbouncer/cache/` is read-only or unwritable, TokenBouncer never crashes your workflow—it falls back cleanly and returns the raw command output and exact exit code.
+- **Workspace Guardrail (Not an OS/VM Sandbox):** `bouncer_run` and TokenBouncer's path/argument filters are **cooperative workspace guardrails for context protection and accidental secret/loop prevention—NOT an OS, container, or VM security sandbox**. Approved commands execute as your local OS user (`shell=False`, `stdin=DEVNULL`); always run untrusted or adversarial code inside an isolated container or VM sandbox and keep `bouncer_run` on **per-call approval** in your MCP client/IDE.
+- **Path Jailing & Expanded Secret Denylist:** `bouncer_peek` and `bouncer_scout` are jailed to the resolved workspace root and `.tokenbouncer/cache/`. Directory traversal (`..`), escaping symlinks, and common secret paths (`*.env`, `*.env.*`, `.envrc`, `credentials.json`, `*.pem`, `*.key`, `secrets.yaml`, `secrets.yml`, `.netrc`, `.ssh`, `.aws`, `.git/config`, with `.env.example` allowed) are blocked at the boundary—and `bouncer_run` blocks CLI bypasses like `git diff --no-index` targeting denied files as well as Windows `.cmd`/`.bat` shell metacharacter injection (`&`, `&&`, `|`, `^`).
+- **Pre-Cache Secret Sanitization:** High-entropy tokens, Basic Auth URLs, key-value credentials, and PEM private key blocks are redacted *before* logs are written to `.tokenbouncer/cache/<hash>.log` or SQLite.
+- **Strict Fail-Open:** If SQLite is locked or `.tokenbouncer/cache/` is read-only or unwritable, TokenBouncer never crashes your workflow—it falls back cleanly and returns the command output and exact exit code.
 
 ### 5. Safe, Non-Destructive Installer & Low-Tax Rules
 
@@ -161,7 +164,12 @@ tokenbouncer dashboard
 tokenbouncer stats --html
 ```
 
-The dashboard surfaces honest, grounded metrics—including **`Est. Money Saved (@ $3/1M tokens)`**, **`Est. Time Saved`** from pre-execution circuit-breaker halts and avoided context bloat, and net **`Peak Efficiency`** after deducting fixed schema/rule overhead. It is generated strictly on demand (never during MCP tool calls) and makes zero hidden network requests.
+The dashboard surfaces conservative, transparently explained metrics—and is generated strictly on demand (never during MCP tool calls) with zero hidden network requests:
+
+- **Per-File Session Baseline Deduplication:** Repeatedly peeking or scouting slices of the same file within a session credits that file's full-file baseline **at most once** (plus any net file growth), preventing inflated savings when reading multiple small slices of a large file.
+- **`Est. Money Saved (@ $3/1M tokens)`:** Reference estimate against a `$3.00 / 1M` uncached input-token rate on deduplicated tokens prevented (actual dollar savings vary by model pricing and prompt-cache hit rates).
+- **`Est. Time Saved`:** Conservative heuristic of **`~2s` per `1,000` deduplicated tokens saved** plus **`~60s` (`1m`) per pre-execution circuit-breaker/thrash halt** (calls with `0` net saved tokens add `0s`).
+- **`Peak Efficiency`:** Net compression ratio after accounting for actual bytes returned.
 
 ### 7. Opt-In Extras (Disabled by Default)
 
@@ -174,7 +182,7 @@ Configure optional features in `~/.tokenbouncer/config.json` or `.tokenbouncer/c
 | Desktop floating status band | `"band_enabled": true` | `TOKENBOUNCER_BAND_ENABLED=1` | Disabled |
 | Background update check notice | `"auto_update": true` | `TOKENBOUNCER_AUTO_UPDATE=1` | Disabled |
 
-Updates are always consent-gated: run `tokenbouncer update` manually to review incoming commits before applying (or see a clean `pip install --upgrade tokenbouncer` instruction for wheel/package installs).
+Updates are always consent-gated: run `tokenbouncer update` manually to review incoming commits before applying (or run `pip install --upgrade git+https://github.com/deemwave-dev/TokenBouncer.git` for package installs).
 
 ---
 

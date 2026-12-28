@@ -42,7 +42,7 @@ except ImportError as exc:
         return False
 
 
-SHELL_OPERATOR_PATTERN = re.compile(r"&&|\|\||[;|><\n\r`]|\$\(")
+SHELL_OPERATOR_PATTERN = re.compile(r"&&|\|\||[&;|^><\n\r`]|\$\(")
 
 
 def _has_shell_operators(command: str) -> bool:
@@ -204,26 +204,44 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not command or is_tokenbouncer_disabled(command):
             return 0
 
-        # Pre-execution 3-strike circuit breaker (ALWAYS active; strictly fail-open)
-        strikes = 0
-        hash_id: Optional[str] = None
-        error_snippet: Optional[str] = None
+        # Pre-execution 3-strike circuit breaker + Same-Error Thrash Guard (ALWAYS active; strictly fail-open)
+        cb_state = {
+            "strikes": 0,
+            "same_error_strikes": 0,
+            "same_error_edits": 0,
+            "hash_id": None,
+            "error_snippet": None,
+            "should_block": False,
+            "block_reason": None,
+        }
         effective_cwd = cwd or None
         with _with_cwd(cwd):
             try:
                 from tokenbouncer.state_db import StateDB
-                strikes, hash_id, error_snippet = StateDB(cwd=effective_cwd).get_command_strikes(
+                cb_state = StateDB(cwd=effective_cwd).get_circuit_breaker_state(
                     command, session_id=session_id, cwd=effective_cwd
                 )
             except Exception as exc:
                 logger.warning("PreToolUse circuit breaker lookup failed (failing open): %s", exc)
 
-        if strikes >= 2:
+        if cb_state.get("should_block"):
+            hash_id = cb_state.get("hash_id")
+            error_snippet = cb_state.get("error_snippet")
+            block_reason = cb_state.get("block_reason")
             hash_ref = f"#{hash_id}" if hash_id else "#<hash>"
-            msg_lines = [
-                f"🛑 TokenBouncer Circuit Breaker: blocked `{command}` before Strike {strikes + 1} "
-                f"({strikes} consecutive identical failures recorded).",
-            ]
+            if block_reason == "thrash":
+                same_count = int(cb_state.get("same_error_strikes", 3))
+                edit_count = int(cb_state.get("same_error_edits", 1))
+                msg_lines = [
+                    f"🛑 TokenBouncer Same-Error Thrash Guard: blocked `{command}` before Attempt {same_count + 1} "
+                    f"({same_count} consecutive identical failures across {edit_count} edit(s)).",
+                ]
+            else:
+                strikes = max(int(cb_state.get("strikes", 0)), int(cb_state.get("same_error_strikes", 2)))
+                msg_lines = [
+                    f"🛑 TokenBouncer Circuit Breaker: blocked `{command}` before Strike {strikes + 1} "
+                    f"({strikes} consecutive identical failures recorded with no workspace edits).",
+                ]
             if error_snippet:
                 first_line = str(error_snippet).splitlines()[0][:160]
                 msg_lines.append(f"Last error: {first_line}")

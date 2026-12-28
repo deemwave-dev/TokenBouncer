@@ -124,35 +124,55 @@ def test_state_db_thrash_tracking_resets_ttl_and_session_scoping(tmp_path: Path)
     assert s2["error_hash"] == s1["error_hash"]
     assert s2["tripped"] is False
 
-    # Pre-check before Attempt 3 on wt3 MUST block with reason "thrash"
-    cb2 = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt3", now=base_ts + 20)
-    assert cb2["should_block"] is True
-    assert cb2["block_reason"] == "thrash"
-    assert cb2["same_error_strikes"] == 2
-    assert cb2["same_error_edits"] == 1
-    assert cb2["strikes"] == 0
-    assert cb2["worktree_changed"] is True
-    assert cb2["hash_id"] == s1["error_hash"]
+    # Pre-check before Attempt 3 on wt3 (genuinely new edit after 2 failures) MUST NOT block!
+    cb2_new_edit = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt3", now=base_ts + 20)
+    assert cb2_new_edit["should_block"] is False
+    assert cb2_new_edit["block_reason"] is None
+    assert cb2_new_edit["same_error_strikes"] == 2
+    assert cb2_new_edit["same_error_edits"] == 1
+    assert cb2_new_edit["strikes"] == 0
+    assert cb2_new_edit["worktree_changed"] is True
+
+    # Re-running on wt2 WITHOUT a new edit after 2 failures DOES block as repeat
+    cb2_untouched = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt2", now=base_ts + 20)
+    assert cb2_untouched["should_block"] is True
+    assert cb2_untouched["block_reason"] == "repeat"
+
+    # Attempt 3 on wt3 also fails with same normalized error (3 consecutive identical failures across 2 edits)
+    s3 = db.record_command_attempt_state(cmd, 1, err_jitter_1, session_id="sA", worktree_hash="wt3", now=base_ts + 22)
+    assert s3["same_error_strikes"] == 3
+    assert s3["same_error_edits"] == 2
+    assert s3["tripped"] is True
+
+    # Pre-check before Attempt 4 on wt4 MUST block with reason "thrash"
+    cb3 = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt4", now=base_ts + 24)
+    assert cb3["should_block"] is True
+    assert cb3["block_reason"] == "thrash"
+    assert cb3["same_error_strikes"] == 3
+    assert cb3["same_error_edits"] == 2
+    assert cb3["strikes"] == 0
+    assert cb3["worktree_changed"] is True
+    assert cb3["hash_id"] == s1["error_hash"]
 
     # Backwards-compatible get_command_strikes still reports 0 when worktree changed
-    legacy_strikes, _, _ = db.get_command_strikes(cmd, session_id="sA", worktree_hash="wt3", now=base_ts + 20)
+    legacy_strikes, _, _ = db.get_command_strikes(cmd, session_id="sA", worktree_hash="wt4", now=base_ts + 24)
     assert legacy_strikes == 0
 
     # Session scoping: another session is completely unaffected
-    cb_other = db.get_circuit_breaker_state(cmd, session_id="sB", worktree_hash="wt3", now=base_ts + 20)
+    cb_other = db.get_circuit_breaker_state(cmd, session_id="sB", worktree_hash="wt4", now=base_ts + 24)
     assert cb_other["should_block"] is False
     assert cb_other["same_error_strikes"] == 0
 
     # TTL expiry: after STRIKE_TTL_SECONDS, breaker does not block
     cb_expired = db.get_circuit_breaker_state(
-        cmd, session_id="sA", worktree_hash="wt3", now=base_ts + 10 + STRIKE_TTL_SECONDS + 1
+        cmd, session_id="sA", worktree_hash="wt4", now=base_ts + 22 + STRIKE_TTL_SECONDS + 1
     )
     assert cb_expired["should_block"] is False
     assert cb_expired["same_error_strikes"] == 0
 
     # Manual / peek reset by hash clears both strikes and thrash counters
     db.reset_circuit_breaker(hash_id=s1["error_hash"], session_id="sA")
-    cb_after_reset = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt3", now=base_ts + 25)
+    cb_after_reset = db.get_circuit_breaker_state(cmd, session_id="sA", worktree_hash="wt4", now=base_ts + 25)
     assert cb_after_reset["should_block"] is False
     assert cb_after_reset["same_error_strikes"] == 0
     assert cb_after_reset["same_error_edits"] == 0
@@ -316,19 +336,25 @@ def test_e2e_edit_wrong_file_five_times_halts_before_attempt_3_and_resets_on_pee
         elif attempt == 2:
             assert rc == 1
             assert int(counter.read_text()) == 2
-            assert "Your edit did not change the error signature" in out
+            assert "Your edit did not change the error signature (2/3 thrash strikes)" in out
+            assert "CIRCUIT BREAKER TRIPPED" not in out
+        elif attempt == 3:
+            # Attempt 3 runs because wt changed (could be a valid fix), then hits 3/3 thrash strikes
+            assert rc == 1
+            assert int(counter.read_text()) == 3
+            assert "Your edits did not change the error signature (3/3 thrash strikes)" in out
             assert "CIRCUIT BREAKER TRIPPED" not in out
         else:
-            # Attempts 3, 4, and 5 must all halt BEFORE spawning child process
+            # Attempts 4 and 5 must halt BEFORE spawning child process
             assert rc == 1
-            assert int(counter.read_text()) == 2
-            assert "CIRCUIT BREAKER TRIPPED: Same-error thrash blocked on Strike 3" in out
+            assert int(counter.read_text()) == 3
+            assert "CIRCUIT BREAKER TRIPPED: Same-error thrash blocked before Attempt 4" in out
             assert "Your edits did not change this failure" in out
             assert "bouncer_peek(" in out
 
-    # Extract cached log hash from Attempt 3 halt output and peek it
-    match = re.search(r'bouncer_peek\("#([0-9a-fA-F]{8})"\)', outputs[2])
-    assert match is not None, f"Expected bouncer_peek hash pointer in:\n{outputs[2]}"
+    # Extract cached log hash from Attempt 4 halt output and peek it
+    match = re.search(r'bouncer_peek\("#([0-9a-fA-F]{8})"\)', outputs[3])
+    assert match is not None, f"Expected bouncer_peek hash pointer in:\n{outputs[3]}"
     hash_id = match.group(1)
 
     peek_out = peek_target(f"#{hash_id}", cwd=str(repo))
@@ -339,7 +365,7 @@ def test_e2e_edit_wrong_file_five_times_halts_before_attempt_3_and_resets_on_pee
     out_after_peek, rc_after_peek = run_command_pruned(cmd, cwd=str(repo), session_id="thrash_sess")
     assert rc_after_peek == 1
     assert "CIRCUIT BREAKER TRIPPED" not in out_after_peek
-    assert int(counter.read_text()) == 3
+    assert int(counter.read_text()) == 4
 
 
 # ---------------------------------------------------------------------------

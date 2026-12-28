@@ -120,9 +120,10 @@ def _get_git_diff_stat(cwd: Optional[str]) -> str:
     target_dir = cwd if cwd and os.path.exists(cwd) else os.getcwd()
     try:
         res = subprocess.run(
-            "git diff --stat HEAD~1 HEAD",
+            ["git", "diff", "--stat", "HEAD~1", "HEAD"],
             cwd=target_dir,
-            shell=True,
+            shell=False,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -131,9 +132,10 @@ def _get_git_diff_stat(cwd: Optional[str]) -> str:
         out = res.stdout.strip()
         if not out:
             res2 = subprocess.run(
-                "git diff --stat",
+                ["git", "diff", "--stat"],
                 cwd=target_dir,
-                shell=True,
+                shell=False,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

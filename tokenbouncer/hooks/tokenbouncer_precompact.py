@@ -196,6 +196,7 @@ def write_session_state_snapshot(
         res = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=str(project_root),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

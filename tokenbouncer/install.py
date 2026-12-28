@@ -28,7 +28,7 @@ from tokenbouncer.config import get_logger
 try:
     from tokenbouncer import __version__
 except ImportError:
-    __version__ = "3.2.1"
+    __version__ = "3.2.2"
 
 logger = get_logger(__name__)
 
@@ -135,6 +135,7 @@ def verify_python_import(
     try:
         res = subprocess.run(
             [python_exe, "-X", "utf8", "-c", "import tokenbouncer"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -847,6 +848,7 @@ def run_install(dry_run: bool = False, custom_vault: str = None, force_prompt: b
         try:
             pip_res = subprocess.run(
                 [python_exe, "-m", "pip", "install", "-e", str(PERMANENT_BIN_DIR)],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -916,7 +918,12 @@ def run_install(dry_run: bool = False, custom_vault: str = None, force_prompt: b
         git_dir = PROJECT_ROOT / ".git"
         if git_dir.exists() and (PROJECT_ROOT / ".githooks").exists():
             if not dry_run:
-                subprocess.run(["git", "config", "core.hooksPath", ".githooks"], cwd=str(PROJECT_ROOT), capture_output=True)
+                subprocess.run(
+                    ["git", "config", "core.hooksPath", ".githooks"],
+                    cwd=str(PROJECT_ROOT),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                )
                 if sys.platform != "win32":
                     # Zip downloads / some clones drop the executable bit; git silently skips non-executable hooks
                     for hook in (PROJECT_ROOT / ".githooks").iterdir():

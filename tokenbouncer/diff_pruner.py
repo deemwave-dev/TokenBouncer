@@ -147,6 +147,7 @@ class DiffPruner:
             repo_check = subprocess.run(
                 ["git", "rev-parse", "--is-inside-work-tree"],
                 cwd=str(work_dir),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -162,6 +163,7 @@ class DiffPruner:
             res = subprocess.run(
                 cmd,
                 cwd=str(work_dir),
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -174,6 +176,7 @@ class DiffPruner:
                 res = subprocess.run(
                     ["git", "diff"],
                     cwd=str(work_dir),
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -277,6 +280,7 @@ class DiffPruner:
                 res = subprocess.run(
                     ["git", "show", f"HEAD:{norm_relpath}"],
                     cwd=work_dir,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

@@ -1,6 +1,6 @@
 # 🛡️ TokenBouncer Architectural Invariants & Agent Guardrails
 
-AI agents developing or modifying this repository MUST strictly preserve these 6 architectural invariants:
+AI agents developing or modifying this repository MUST strictly preserve these 7 architectural invariants:
 
 1. **Zero-Leak Namespace:** All library modules live under `tokenbouncer/` (e.g. `tokenbouncer/server.py`). Never add single-file modules to root.
 2. **Strict Claude Code Hook Schema:** Always use nested schema:
@@ -9,3 +9,4 @@ AI agents developing or modifying this repository MUST strictly preserve these 6
 4. **Zero Cross-Project Contamination:** Never reference external personal projects, private webhooks, or machine-specific absolute paths.
 5. **Never Clobber User Settings:** Always create `.json.bak` and abort on JSON parse error instead of writing `{}`.
 6. **Lean 3-Tool MCP Surface:** Exactly 3 MCP tools: `bouncer_run`, `bouncer_scout`, `bouncer_peek`.
+7. **Mandatory Pre-Ship Red-Team Gate:** Before any public release or shipping a new feature, run an adversarial self-audit trying to break the feature (bypass denylists/validators, test edge cases like huge single lines, untracked files, timeouts, Windows shell operators, subprocess `stdin` leaks, and verify every README/UI claim matches actual code paths). Never rely solely on happy-path unit tests written alongside the code.

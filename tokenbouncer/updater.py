@@ -49,7 +49,7 @@ SOURCE_MARKER = Path.home() / ".tokenbouncer" / "source_repo.txt"
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}  # never hang on a credential prompt
     return subprocess.run(
-        ["git", *args], cwd=str(repo), capture_output=True, text=True,
+        ["git", *args], cwd=str(repo), stdin=subprocess.DEVNULL, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=timeout, env=env
     )
 
@@ -273,7 +273,7 @@ def run_update(
                 logger.debug("Update confirmation interrupted: %s", exc)
                 answer = "n"
             if answer == "v":
-                subprocess.run(["git", "diff", f"HEAD..{target}"], cwd=str(repo))
+                subprocess.run(["git", "diff", f"HEAD..{target}"], cwd=str(repo), stdin=subprocess.DEVNULL)
                 continue
             if answer in ("y", "yes"):
                 break
@@ -294,6 +294,7 @@ def run_update(
             res = subprocess.run(
                 [sys.executable, "-m", "pytest", *tests],
                 cwd=str(repo),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -322,6 +323,7 @@ def run_update(
             subprocess.run(
                 [sys.executable, "-c", "from tokenbouncer.install import relocate_to_permanent_bin as r; r()"],
                 cwd=str(repo),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=120,
             )
@@ -369,6 +371,7 @@ def guard_push(stdin_text: str, repo: Optional[Path] = None, err: Optional[Calla
         audit = subprocess.run(
             [sys.executable, str(Path(__file__).resolve().parent / "clean_room_audit.py"), "--range", f"{base}..{local_sha}"],
             cwd=str(repo),
+            stdin=subprocess.DEVNULL,
         )
         if audit.returncode != 0:
             return 1

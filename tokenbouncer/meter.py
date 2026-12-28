@@ -21,13 +21,21 @@ from tokenbouncer.config import get_logger, get_tokenbouncer_dir, get_project_ro
 
 logger = get_logger(__name__)
 
-SECONDS_PER_INTERCEPTED_CALL = 15
-SECONDS_PER_BLOCKED_LOOP = 120
+SECONDS_PER_1K_SAVED_TOKENS = 2.0
+SECONDS_PER_BLOCKED_LOOP = 60
+_FILE_BASELINE_TOOLS = frozenset({"bouncer_peek", "bouncer_scout"})
 
 
-def calculate_est_time_saved_seconds(calls: int, blocked_loops: int = 0) -> int:
-    """Estimate wall-clock time saved in seconds (~15s/call + ~2m/blocked loop)."""
-    return max(0, int(calls)) * SECONDS_PER_INTERCEPTED_CALL + max(0, int(blocked_loops)) * SECONDS_PER_BLOCKED_LOOP
+def calculate_est_time_saved_seconds(saved_tokens: int = 0, blocked_loops: int = 0) -> int:
+    """
+    Conservative wall-clock time-saved heuristic in seconds:
+    - ~2s per 1,000 deduplicated saved tokens (avoided prompt prefill & long-context turn latency).
+    - ~60s per pre-execution blocked failure loop (avoided failing command run + wasted retry turn).
+    - Calls with 0 net saved tokens add 0s.
+    """
+    token_secs = int((max(0, int(saved_tokens)) * SECONDS_PER_1K_SAVED_TOKENS) // 1000)
+    loop_secs = max(0, int(blocked_loops)) * SECONDS_PER_BLOCKED_LOOP
+    return token_secs + loop_secs
 
 
 def format_time_saved(seconds: int) -> str:
@@ -43,36 +51,68 @@ def format_time_saved(seconds: int) -> str:
     minutes = (total % 3600) // 60
     return f"{hours}h {minutes}m" if minutes else f"{hours}h"
 
-def sanitize_log_text(text: str) -> str:
-    r"""
-    Sanitizes arbitrary text (command line, tool targets, errors) before recording to stats or dashboard:
-    1. Key-value secrets: prefixed env vars (API_KEY=x), assignments (token: x), CLI flags (--token x, Bearer x)
-    2. Known Token Prefixes: ghp_, gho_, github_pat_, sk-, AKIA, AIzaSy, etc.
-    3. User Home Paths & Machine Username: replaces C:\Users\<user> or /home/<user> with ~
-    4. URL credentials: https://user:pass@host -> https://[REDACTED]@host
+def sanitize_secrets(text: str) -> str:
+    """
+    Redacts credentials, private keys, API tokens, and basic-auth secrets from raw text
+    without rewriting ordinary filesystem paths (safe for cached command logs before disk write).
     """
     if not text:
         return ""
 
     s = str(text)
 
-    # 1. URLs with embedded credentials
-    s = re.sub(r'(https?://)[^:\s]+:[^@\s]+@', r'\1[REDACTED]@', s)
-
-    # 2. Key-value secrets: prefixed env vars (API_KEY=, GITHUB_TOKEN=), assignments (token: x),
-    #    and space-separated CLI flags / schemes (--token xyz, Bearer xyz). Only the value (group 3) is redacted.
+    # 1. PEM private key blocks
     s = re.sub(
-        r'(?i)([a-z0-9_-]*?(?:token|key|secret|password|pass|auth|bearer))(\s*[:=]\s*|\s+)(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)',
-        r'\1\2[REDACTED]',
-        s
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_PRIVATE_KEY]",
+        s,
     )
 
-    # 3. Known high-entropy secret prefixes (catch tokens that appear without a key name)
-    s = re.sub(r'gh[pousr]_[A-Za-z0-9_]{30,}', '[REDACTED_GH_TOKEN]', s)
-    s = re.sub(r'github_pat_[A-Za-z0-9_]{60,}', '[REDACTED_GH_PAT]', s)
-    s = re.sub(r'sk-[a-zA-Z0-9_\-]{20,}', '[REDACTED_API_KEY]', s)
-    s = re.sub(r'AKIA[0-9A-Z]{16}', '[REDACTED_AWS_KEY]', s)
-    s = re.sub(r'AIzaSy[A-Za-z0-9_\-]{33}', '[REDACTED_GOOGLE_KEY]', s)
+    # 2. URLs with embedded Basic Auth credentials
+    s = re.sub(r"(https?://)[^:\s/@]+:[^@\s]+@", r"\1[REDACTED]@", s)
+
+    # 3. Key-value secret assignments (env vars, YAML/JSON keys, CLI --flag=val, $token = 'val')
+    s = re.sub(
+        r'(?i)(\b(?:[a-z0-9_.-]*?(?:token|secret|password|passwd|pwd|bearer)|'
+        r'(?:[a-z0-9_.-]*?[_-])?(?:api_?key|private_?key|access_?key|secret_?key|client_?key|auth_?key|ssh_?key|key|pass|auth))["\']?)'
+        r'(\s*[:=]\s*)(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)',
+        r"\1\2[REDACTED]",
+        s,
+    )
+
+    # 4. Space-separated CLI secret flags (--token xyz, --api-key xyz) and HTTP auth schemes (Bearer xyz)
+    s = re.sub(
+        r'(?i)((?:--?[a-z0-9_-]*?(?:token|key|secret|password|pass|passwd|pwd|auth))|\b(?:Bearer|Basic))'
+        r'(\s+)(["\']?[A-Za-z0-9_\-\.~+/]{8,}=*["\']?)',
+        r"\1\2[REDACTED]",
+        s,
+    )
+
+    # 5. Known high-entropy token prefixes (even without key names)
+    s = re.sub(r"gh[pousr]_[A-Za-z0-9_]{20,}", "[REDACTED_GH_TOKEN]", s)
+    s = re.sub(r"github_pat_[A-Za-z0-9_]{30,}", "[REDACTED_GH_PAT]", s)
+    s = re.sub(r"sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_\-]{20,}", "[REDACTED_API_KEY]", s)
+    s = re.sub(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}", "[REDACTED_STRIPE_KEY]", s)
+    s = re.sub(r"AKIA[0-9A-Z]{16}", "[REDACTED_AWS_KEY]", s)
+    s = re.sub(r"AIzaSy[A-Za-z0-9_\-]{33}", "[REDACTED_GOOGLE_KEY]", s)
+    s = re.sub(r"xox[baprs]-[A-Za-z0-9\-]{16,}", "[REDACTED_SLACK_TOKEN]", s)
+    s = re.sub(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED_JWT]", s)
+
+    return s
+
+
+def sanitize_log_text(text: str) -> str:
+    r"""
+    Sanitizes arbitrary text (command line, tool targets, errors) before recording to stats or dashboard:
+    1. Key-value secrets: prefixed env vars (API_KEY=x), assignments (token: x), CLI flags (--token x, Bearer x)
+    2. Known Token Prefixes & PEM blocks: ghp_, gho_, github_pat_, sk-, AKIA, AIzaSy, JWT, PRIVATE KEY, etc.
+    3. User Home Paths & Machine Username: replaces C:\Users\<user> or /home/<user> with ~
+    4. URL credentials: https://user:pass@host -> https://[REDACTED]@host
+    """
+    if not text:
+        return ""
+
+    s = sanitize_secrets(text)
 
     # 4. User home path normalization
     try:
@@ -248,6 +288,7 @@ class TokenMeter:
         self._session_calls = 0
         self._session_id: str = uuid.uuid4().hex[:12]
         self._session_updated_at: Optional[str] = None
+        self._session_file_baselines: Dict[str, int] = {}
         self._lifetime_chars_in = 0
         self._lifetime_chars_out = 0
         self._lifetime_bytes_in = 0
@@ -326,8 +367,16 @@ class TokenMeter:
                     )
                     self._estimated_usd_saved = round(self._lifetime_tokens_saved * (3.00 / 1_000_000), 2)
                     self._est_time_saved_seconds = calculate_est_time_saved_seconds(
-                        self._lifetime_calls, self._lifetime_blocked_loops
+                        self._lifetime_tokens_saved, self._lifetime_blocked_loops
                     )
+                    disk_cs = data.get("current_session")
+                    if isinstance(disk_cs, dict) and isinstance(disk_cs.get("file_baselines"), dict):
+                        if not self._session_file_baselines:
+                            self._session_file_baselines = {
+                                str(k): int(v)
+                                for k, v in disk_cs["file_baselines"].items()
+                                if isinstance(v, (int, float))
+                            }
         except Exception as exc:
             logger.warning("Failed to load lifetime stats from %s: %s", stats_path, exc)
 
@@ -348,6 +397,7 @@ class TokenMeter:
                     "calls": self._session_calls,
                     "session_id": self._session_id,
                     "updated_at": self._session_updated_at or datetime.now().isoformat(),
+                    "file_baselines": dict(list(self._session_file_baselines.items())[-500:]),
                 },
                 "lifetime_bytes_in": self._lifetime_bytes_in,
                 "lifetime_bytes_out": self._lifetime_bytes_out,
@@ -425,7 +475,7 @@ class TokenMeter:
                 new_blocked_loops = int(global_data.get("blocked_loops", 0)) + (1 if blocked_loop else 0)
                 global_data["blocked_loops"] = new_blocked_loops
                 global_data["est_time_saved_seconds"] = calculate_est_time_saved_seconds(
-                    new_calls, new_blocked_loops
+                    new_tokens, new_blocked_loops
                 )
                 global_data.pop("quota_hours_rescued", None)
                 if local_payload:
@@ -450,6 +500,32 @@ class TokenMeter:
         except Exception as exc:
             logger.warning("Failed to update global stats in %s: %s", global_dir, exc)
 
+    @staticmethod
+    def _normalize_file_baseline_key(
+        tool: str,
+        target: str,
+        cwd: Optional[Union[str, Path]] = None,
+        file_key: Optional[str] = None,
+    ) -> Optional[str]:
+        """Return a canonical per-session file key for deduplicating repeated file reads/peeks."""
+        if tool not in _FILE_BASELINE_TOOLS:
+            return None
+        raw = (file_key or target or "").strip()
+        if not raw or raw.startswith("#"):
+            return None
+        if raw.endswith(" [fast-path]"):
+            raw = raw[: -len(" [fast-path]")].strip()
+        if not raw:
+            return None
+        try:
+            p = Path(raw)
+            if not p.is_absolute() and cwd is not None:
+                p = Path(cwd) / p
+            norm = p.resolve(strict=False).as_posix()
+        except OSError:
+            norm = raw.replace("\\", "/")
+        return norm.lower() if os.name == "nt" else norm
+
     def record(
         self,
         chars_in: int,
@@ -460,9 +536,12 @@ class TokenMeter:
         bytes_out: Optional[int] = None,
         cwd: Optional[Union[str, Path]] = None,
         blocked_loop: bool = False,
+        file_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Record an interception turn using transparent raw bytes & 4-bytes/token delta.
+        Deduplicates per-file baseline savings within a session so peeking the same
+        large file repeatedly never credits its full-file baseline more than once.
         Returns dict with turn, session, and lifetime byte/token statistics.
         """
         with self._lock:
@@ -490,6 +569,13 @@ class TokenMeter:
                             disk_data.get("blocked_loops", self._lifetime_blocked_loops)
                         )
                         self._recent_events = disk_data.get("recent_events", self._recent_events)
+                    disk_cs = disk_data.get("current_session")
+                    if isinstance(disk_cs, dict) and isinstance(disk_cs.get("file_baselines"), dict):
+                        for k, v in disk_cs["file_baselines"].items():
+                            if isinstance(v, (int, float)):
+                                prev_v = self._session_file_baselines.get(str(k), 0)
+                                if int(v) > prev_v:
+                                    self._session_file_baselines[str(k)] = int(v)
             except Exception as exc:
                 logger.warning("Failed to sync lifetime stats from %s: %s", stats_path, exc)
 
@@ -497,22 +583,44 @@ class TokenMeter:
             safe_chars_out = max(0, int(chars_out))
             raw_bytes_in = max(0, int(bytes_in)) if bytes_in is not None else safe_chars_in
             raw_bytes_out = max(0, int(bytes_out)) if bytes_out is not None else safe_chars_out
-            saved_bytes = max(0, raw_bytes_in - raw_bytes_out)
 
-            tokens_in = raw_bytes_in // self.BYTES_PER_TOKEN
+            bkey = self._normalize_file_baseline_key(tool, target, cwd=cwd, file_key=file_key)
+            deduped_repeat = False
+            if bkey is not None and raw_bytes_in > 0:
+                credited_baseline = self._session_file_baselines.get(bkey, 0)
+                if credited_baseline >= raw_bytes_in:
+                    deduped_repeat = True
+                    effective_bytes_in = raw_bytes_out
+                    effective_chars_in = safe_chars_out
+                elif credited_baseline > 0:
+                    uncredited_delta = raw_bytes_in - credited_baseline
+                    effective_bytes_in = min(raw_bytes_in, raw_bytes_out + uncredited_delta)
+                    effective_chars_in = min(safe_chars_in, safe_chars_out + uncredited_delta)
+                    self._session_file_baselines[bkey] = raw_bytes_in
+                else:
+                    effective_bytes_in = raw_bytes_in
+                    effective_chars_in = safe_chars_in
+                    self._session_file_baselines[bkey] = raw_bytes_in
+            else:
+                effective_bytes_in = raw_bytes_in
+                effective_chars_in = safe_chars_in
+
+            saved_bytes = max(0, effective_bytes_in - raw_bytes_out)
+
+            tokens_in = effective_bytes_in // self.BYTES_PER_TOKEN
             tokens_out = raw_bytes_out // self.BYTES_PER_TOKEN
             saved_tokens = saved_bytes // self.BYTES_PER_TOKEN
 
-            self._session_chars_in += safe_chars_in
+            self._session_chars_in += effective_chars_in
             self._session_chars_out += safe_chars_out
-            self._session_bytes_in += raw_bytes_in
+            self._session_bytes_in += effective_bytes_in
             self._session_bytes_out += raw_bytes_out
             self._session_saved_bytes += saved_bytes
             self._session_calls += 1
 
-            self._lifetime_chars_in += safe_chars_in
+            self._lifetime_chars_in += effective_chars_in
             self._lifetime_chars_out += safe_chars_out
-            self._lifetime_bytes_in += raw_bytes_in
+            self._lifetime_bytes_in += effective_bytes_in
             self._lifetime_bytes_out += raw_bytes_out
             self._lifetime_saved_bytes += saved_bytes
             self._lifetime_calls += 1
@@ -524,7 +632,7 @@ class TokenMeter:
             self._lifetime_tokens_saved = self._lifetime_saved_bytes // self.BYTES_PER_TOKEN
             self._estimated_usd_saved = round(self._lifetime_tokens_saved * (3.00 / 1_000_000), 2)
             self._est_time_saved_seconds = calculate_est_time_saved_seconds(
-                self._lifetime_calls, self._lifetime_blocked_loops
+                self._lifetime_tokens_saved, self._lifetime_blocked_loops
             )
 
             # Rolling list of last 15 events
@@ -536,7 +644,7 @@ class TokenMeter:
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "tool": clean_tool,
                     "target": clean_target[:80] if clean_target else "turn",
-                    "bytes_in": raw_bytes_in,
+                    "bytes_in": effective_bytes_in,
                     "bytes_out": raw_bytes_out,
                     "saved_bytes": saved_bytes,
                     "tokens_in": tokens_in,
@@ -550,9 +658,9 @@ class TokenMeter:
             self._session_updated_at = datetime.now().isoformat()
             local_payload = self._save_lifetime_stats(cwd=cwd)
             self._update_global_stats(
-                chars_in=safe_chars_in,
+                chars_in=effective_chars_in,
                 chars_out=safe_chars_out,
-                bytes_in=raw_bytes_in,
+                bytes_in=effective_bytes_in,
                 bytes_out=raw_bytes_out,
                 saved_bytes=saved_bytes,
                 saved_tokens=saved_tokens,
@@ -572,13 +680,16 @@ class TokenMeter:
 
             if turn_saved_tokens > 0:
                 receipt = f"🛡️ [TokenBouncer: Pruned | ~{turn_saved_tokens:,} tokens saved]"
+            elif deduped_repeat:
+                receipt = "🛡️ [TokenBouncer: Output Verified | baseline already counted this session]"
             else:
                 receipt = "🛡️ [TokenBouncer: Output Verified]"
 
             return {
-                "bytes_in": raw_bytes_in,
+                "bytes_in": effective_bytes_in,
                 "bytes_out": raw_bytes_out,
                 "saved_bytes": saved_bytes,
+                "deduplicated_repeat": deduped_repeat,
                 "tokens_in": tokens_in,
                 "tokens_out": tokens_out,
                 "saved_tokens": saved_tokens,
@@ -593,6 +704,7 @@ class TokenMeter:
                     "calls": self._session_calls,
                     "session_id": self._session_id,
                     "updated_at": self._session_updated_at or datetime.now().isoformat(),
+                    "file_baselines": dict(list(self._session_file_baselines.items())[-500:]),
                 },
                 "lifetime_bytes_in": self._lifetime_bytes_in,
                 "lifetime_bytes_out": self._lifetime_bytes_out,
@@ -625,6 +737,7 @@ class TokenMeter:
             self._session_bytes_out = 0
             self._session_saved_bytes = 0
             self._session_calls = 0
+            self._session_file_baselines = {}
             self._session_id = uuid.uuid4().hex[:12]
             self._session_updated_at = datetime.now().isoformat()
 
@@ -665,9 +778,9 @@ class TokenMeter:
 
             return (
                 f"🛡️ TokenBouncer Status:\n"
-                f"• Session savings: ~{session_saved_tokens:,} tokens prevented across {session_calls} calls.\n"
+                f"• Session savings: ~{session_saved_tokens:,} tokens prevented across {session_calls} calls (per-file baseline deduplicated).\n"
                 f"• Lifetime savings: ~{self._lifetime_tokens_saved:,} tokens prevented across {self._lifetime_calls} calls.\n"
-                f"• Financial ROI: ~${self._estimated_usd_saved:,.2f} est. (@ $3/1M tokens) | ~{format_time_saved(self._est_time_saved_seconds)} est. wall-clock time saved."
+                f"• Financial ROI: ~${self._estimated_usd_saved:,.2f} est. (@ $3/1M tokens) | ~{format_time_saved(self._est_time_saved_seconds)} est. wall-clock time saved (~2s/1k tokens + ~1m/blocked loop)."
             )
 
 # Global singleton meter for server session

@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from tokenbouncer.config import (
     _find_enclosing_project_root,
+    _has_parent_traversal,
+    _is_sensitive_path,
     get_default_timeout,
     get_logger,
     get_tokenbouncer_dir,
@@ -32,7 +34,7 @@ from tokenbouncer.config import (
     set_session_project_root,
     validate_workspace_path,
 )
-from tokenbouncer.meter import GLOBAL_METER, emit_hud_pill, is_tokenbouncer_disabled
+from tokenbouncer.meter import GLOBAL_METER, emit_hud_pill, is_tokenbouncer_disabled, sanitize_secrets
 from tokenbouncer.state_db import GLOBAL_STATE_DB, StateDB
 
 logger = get_logger(__name__)
@@ -41,8 +43,15 @@ MAX_CACHE_FILES = 50
 MAX_PEEK_LINES = 120
 MAX_MULTI_PEEK_LINES = 180
 MAX_PEEK_LINE_CHARS = 300
+MAX_PRUNE_LINE_CHARS = 500
+MAX_PRUNED_OUTPUT_CHARS = 16_000
+MAX_PRUNED_OUTPUT_BYTES = 16_384
+MAX_PEEK_OUTPUT_CHARS = 20_000
+MAX_PEEK_OUTPUT_BYTES = 20_480
 
-_STANDALONE_SHELL_OPERATORS = frozenset({"&&", "||", "|", ";", ">", ">>", "<", "<<"})
+_STANDALONE_SHELL_OPERATORS = frozenset({"&", "&&", "||", "|", ";", "^", ">", ">>", "<", "<<"})
+_WIN_BATCH_METACHARS = ("&", "|", "<", ">", "^", "\r", "\n", "%")
+_NULL_DEVICE_NAMES = frozenset({"/dev/null", "nul", "-"})
 
 
 def _get_state_db(cwd: Optional[str] = None) -> StateDB:
@@ -55,12 +64,18 @@ def _get_state_db(cwd: Optional[str] = None) -> StateDB:
 
 
 def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
-    """Detect unquoted shell operators (&&, ||, |, ;, >, <, `, $() in a command string or argv."""
+    """Detect unquoted shell operators (&, &&, ||, |, ;, ^, >, <, `, $(), newlines, and Windows .cmd/.bat metacharacters."""
     if isinstance(command, Sequence) and not isinstance(command, (str, bytes)):
-        for token in command:
-            tok = str(token).strip()
+        tokens = [str(t) for t in command]
+        for token in tokens:
+            tok = token.strip()
             if tok in _STANDALONE_SHELL_OPERATORS:
                 return tok
+        if tokens and tokens[0].strip().lower().endswith((".cmd", ".bat")):
+            for arg in tokens[1:]:
+                for meta in _WIN_BATCH_METACHARS:
+                    if meta in arg:
+                        return "\\n" if meta == "\n" else ("\\r" if meta == "\r" else meta)
         return None
 
     if not isinstance(command, str):
@@ -68,25 +83,37 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
 
     in_single = False
     in_double = False
-    escaped = False
+    is_win_batch_prefix = bool(re.match(r"""^\s*(?:"[^"]+\.(?:cmd|bat)"|'[^']+\.(?:cmd|bat)'|\S+\.(?:cmd|bat))(?:\s|$)""", command, re.IGNORECASE))
     i = 0
     n = len(command)
     while i < n:
         ch = command[i]
+        if ch == "\n":
+            return "\\n"
+        if ch == "\r":
+            return "\\r"
+
         if in_single:
             if ch == "'":
                 in_single = False
+                i += 1
+                continue
+            # Windows cmd.exe does not treat single quotes as quoting boundaries
+            if os.name == "nt" or is_win_batch_prefix:
+                if ch == "&" and i + 1 < n and command[i + 1] == "&":
+                    return "&&"
+                if ch == "&":
+                    return "&"
+                if ch == "|" and i + 1 < n and command[i + 1] == "|":
+                    return "||"
+                if ch in ("|", "^", ">", "<"):
+                    return ch
             i += 1
             continue
 
-        if escaped:
-            escaped = False
-            i += 1
-            continue
-
-        if ch == "\\":
-            escaped = True
-            i += 1
+        # Backslash only escapes quotes or backslash itself (never swallows & | ^ ; > < on Windows paths)
+        if ch == "\\" and i + 1 < n and command[i + 1] in ('"', "'", "\\"):
+            i += 2
             continue
 
         if in_double:
@@ -98,6 +125,8 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
                 return "`"
             if ch == "$" and i + 1 < n and command[i + 1] == "(":
                 return "$("
+            if is_win_batch_prefix and ch in ("&", "|", "<", ">", "^", "%"):
+                return ch
             i += 1
             continue
 
@@ -115,12 +144,16 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
             return "$("
         if ch == "&" and i + 1 < n and command[i + 1] == "&":
             return "&&"
+        if ch == "&":
+            return "&"
         if ch == "|" and i + 1 < n and command[i + 1] == "|":
             return "||"
         if ch == "|":
             return "|"
         if ch == ";":
             return ";"
+        if ch == "^":
+            return "^"
         if ch == ">":
             if i + 1 < n and command[i + 1] == ">":
                 return ">>"
@@ -130,6 +163,168 @@ def detect_shell_operator(command: Union[str, Sequence[str]]) -> Optional[str]:
                 return "<<"
             return "<"
         i += 1
+
+    return None
+
+
+def _detect_batch_arg_injection(argv: Sequence[str]) -> Optional[str]:
+    """Reject cmd.exe metacharacters in arguments when the resolved executable is a .bat/.cmd script."""
+    if not argv:
+        return None
+    exe_lower = str(argv[0]).strip().lower()
+    if not exe_lower.endswith((".cmd", ".bat")):
+        return None
+    for arg in argv[1:]:
+        s_arg = str(arg)
+        for meta in _WIN_BATCH_METACHARS:
+            if meta in s_arg:
+                return "\\n" if meta == "\n" else ("\\r" if meta == "\r" else meta)
+    return None
+
+
+def _truncate_prune_line(line: str, max_chars: int = MAX_PRUNE_LINE_CHARS) -> str:
+    """Cap a single command output line so minified single-line blobs cannot flood context."""
+    body = line.rstrip("\r\n")
+    if len(body) > max_chars:
+        omitted = len(body) - max_chars
+        return f"{body[:max_chars]}… [{omitted:,} chars truncated]"
+    return body
+
+
+def _enforce_output_budget(
+    text: str,
+    max_chars: int,
+    max_bytes: int,
+    hint: str = "",
+) -> str:
+    """Enforce a hard character and UTF-8 byte ceiling on any tool output."""
+    capped = text
+    was_capped = False
+    if len(capped) > max_chars:
+        capped = capped[:max_chars]
+        was_capped = True
+    encoded = capped.encode("utf-8", errors="replace")
+    if len(encoded) > max_bytes:
+        capped = encoded[:max_bytes].decode("utf-8", errors="ignore")
+        was_capped = True
+    if was_capped:
+        suffix = f"\n... [Output capped at {max_bytes // 1024} KB budget{f' — {hint}' if hint else ''}]"
+        return capped.rstrip() + suffix
+    return capped
+
+
+def _check_command_secret_or_boundary_leak(argv: Sequence[str], target_cwd: str) -> Optional[str]:
+    """
+    Guard bouncer_run against CLI bypasses targeting denied secret files or escaping the workspace
+    (e.g., `git diff --no-index /dev/null prod.env`, `git show HEAD:secrets.yaml`, `cat credentials.json`).
+    Returns an access-denied message string if blocked, else None.
+    """
+    if not argv:
+        return None
+
+    exe = _normalize_exe_name(argv[0])
+    args = [str(a) for a in argv[1:]]
+
+    # 1. Special git flag & operand validation (-C, --git-dir, --work-tree, --no-index, HEAD:<secret>)
+    if exe == "git":
+        has_no_index = False
+        after_double_dash = False
+        idx = 0
+        no_index_operands: List[str] = []
+        git_subcmd: Optional[str] = None
+        git_dir_opts_with_arg = {"-C", "--git-dir", "--work-tree", "-c"}
+
+        while idx < len(args):
+            tok = args[idx]
+            if after_double_dash:
+                no_index_operands.append(tok)
+                if _is_sensitive_path(Path(tok)):
+                    return f"Access denied: sensitive path '{tok}' is blocked"
+                idx += 1
+                continue
+
+            if tok == "--":
+                after_double_dash = True
+                idx += 1
+                continue
+
+            if tok in ("-C", "--git-dir", "--work-tree") and idx + 1 < len(args):
+                dir_target = args[idx + 1]
+                try:
+                    validate_workspace_path(dir_target, cwd=target_cwd, allow_cache=False)
+                except (PermissionError, ValueError) as exc:
+                    return str(exc)
+                idx += 2
+                continue
+
+            if tok.startswith(("--git-dir=", "--work-tree=")):
+                dir_target = tok.split("=", 1)[1]
+                try:
+                    validate_workspace_path(dir_target, cwd=target_cwd, allow_cache=False)
+                except (PermissionError, ValueError) as exc:
+                    return str(exc)
+                idx += 1
+                continue
+
+            if tok == "-c" and idx + 1 < len(args):
+                idx += 2
+                continue
+
+            if tok == "--no-index" or tok.startswith("--no-index="):
+                has_no_index = True
+                idx += 1
+                continue
+
+            if tok.startswith("--output="):
+                out_target = tok.split("=", 1)[1]
+                if _is_sensitive_path(Path(out_target)):
+                    return f"Access denied: sensitive path '{out_target}' is blocked"
+                idx += 1
+                continue
+
+            if not tok.startswith("-"):
+                if git_subcmd is None:
+                    git_subcmd = tok.lower()
+                else:
+                    no_index_operands.append(tok)
+                    # Check <rev>:<path> specs like HEAD:.env or main:config/secrets.yaml
+                    if ":" in tok and not re.match(r"^[A-Za-z]:[/\\]", tok):
+                        rev_path = tok.split(":", 1)[1]
+                        if rev_path and (_is_sensitive_path(Path(rev_path)) or _has_parent_traversal(rev_path)):
+                            return f"Access denied: sensitive path '{tok}' is blocked"
+                    if _is_sensitive_path(Path(tok)):
+                        return f"Access denied: sensitive path '{tok}' is blocked"
+            idx += 1
+
+        if has_no_index:
+            for operand in no_index_operands:
+                if operand.strip().lower() in _NULL_DEVICE_NAMES:
+                    continue
+                try:
+                    validate_workspace_path(operand, cwd=target_cwd, allow_cache=False)
+                except (PermissionError, ValueError) as exc:
+                    return str(exc)
+
+    # 2. Universal argument check for denied secret filenames across all CLI tools
+    skip_next_inline_code = False
+    inline_code_flags = {"-c", "/c", "-e", "--eval", "-command"}
+    for tok in args:
+        if skip_next_inline_code:
+            skip_next_inline_code = False
+            continue
+        if tok.lower() in inline_code_flags:
+            skip_next_inline_code = True
+            continue
+        candidates = [tok]
+        if "=" in tok and tok.startswith("-"):
+            candidates.append(tok.split("=", 1)[1])
+        for cand in candidates:
+            cleaned = cand.strip().strip("\"'")
+            if not cleaned or "\n" in cleaned or ";" in cleaned or " " in cleaned and not os.path.exists(cleaned):
+                if not cleaned or "\n" in cleaned or ";" in cleaned:
+                    continue
+            if _is_sensitive_path(Path(cleaned)):
+                return f"Access denied: sensitive path '{cleaned}' is blocked"
 
     return None
 
@@ -344,15 +539,18 @@ def cache_command_output(
     cwd: Optional[str] = None,
 ) -> Tuple[str, Optional[Path]]:
     """
-    Persist command output to the active TokenBouncer cache dir, maintain the ring buffer,
-    and record the hash-to-path mapping in StateDB. Strictly fail-open.
+    Sanitize secrets and persist command output to the active TokenBouncer cache dir,
+    maintain the ring buffer, and record the hash-to-path mapping in StateDB. Strictly fail-open.
     """
+    sanitized_cmd = sanitize_secrets(command)
+    sanitized_output = sanitize_secrets(raw_output)
+
     state_db = _get_state_db(cwd)
     try:
-        hash_id, _ = state_db.compute_error_hash(command, raw_output)
+        hash_id, _ = state_db.compute_error_hash(sanitized_cmd, sanitized_output)
     except Exception as exc:
         logger.warning("compute_error_hash failed, using sha256 fallback: %s", exc)
-        hash_id = hashlib.sha256((command + raw_output).encode("utf-8", errors="replace")).hexdigest()[:8]
+        hash_id = hashlib.sha256((sanitized_cmd + sanitized_output).encode("utf-8", errors="replace")).hexdigest()[:8]
 
     try:
         workspace_root = get_workspace_root(cwd)
@@ -368,11 +566,11 @@ def cache_command_output(
         target_file = cache_dir / f"{hash_id}.log"
         log_content = (
             f"=== TokenBouncer Log #{hash_id} [{datetime.now().isoformat()}] ===\n"
-            f"Command: {command}\n"
+            f"Command: {sanitized_cmd}\n"
             f"Cwd: {workspace_root}\n"
             f"Exit Code: {exit_code}\n"
             f"=== RAW OUTPUT ===\n"
-            f"{raw_output}\n"
+            f"{sanitized_output}\n"
         )
         target_file.write_text(log_content, encoding="utf-8", errors="replace")
         cache_file = target_file
@@ -393,11 +591,20 @@ def cache_command_output(
 
     if cache_file is not None:
         try:
-            state_db.record_cached_log(hash_id, str(cache_file.resolve()), command)
+            state_db.record_cached_log(hash_id, str(cache_file.resolve()), sanitized_cmd)
         except Exception as exc:
             logger.warning("Failed to record cached log #%s in StateDB: %s", hash_id, exc)
 
     return (hash_id, cache_file)
+
+
+def _coerce_timeout_stream(val: Any) -> str:
+    """Safely convert TimeoutExpired.stdout / stderr (bytes | str | None) to UTF-8 text."""
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)
 
 
 def run_command_pruned(
@@ -449,6 +656,21 @@ def run_command_pruned(
     if resolved_exe:
         argv[0] = resolved_exe
 
+    batch_op = _detect_batch_arg_injection(argv)
+    if batch_op is not None:
+        return (
+            f"❌ [Shell Operator Not Supported: '{batch_op}']\n"
+            "Windows .bat/.cmd scripts invoke cmd.exe under the hood and cannot safely receive "
+            "shell metacharacters (&, |, <, >, ^, %, newlines) via bouncer_run.\n"
+            "Action: Pass plain arguments without shell metacharacters, or run directly in the native terminal.",
+            2,
+        )
+
+    leak_violation = _check_command_secret_or_boundary_leak(argv, target_cwd)
+    if leak_violation is not None:
+        logger.warning("Blocked command targeting sensitive/escaping path (%r): %s", display_cmd, leak_violation)
+        return (f"🛡️ [Access Denied]: {leak_violation}", 1)
+
     disabled = False
     try:
         disabled = is_tokenbouncer_disabled(display_cmd)
@@ -456,8 +678,9 @@ def run_command_pruned(
         logger.warning("Failed to check TokenBouncer disabled state: %s", exc)
 
     state_db = _get_state_db(target_cwd)
+    pre_wt_hash: Optional[str] = None
 
-    # Pre-execution 3-strike circuit breaker (BEFORE spawning child process)
+    # Pre-execution 3-strike circuit breaker & Same-Error Thrash Guard (BEFORE spawning child process)
     if not disabled:
         cb_state: Dict[str, Any] = {
             "strikes": 0,
@@ -465,6 +688,7 @@ def run_command_pruned(
             "same_error_edits": 0,
             "hash_id": None,
             "error_snippet": None,
+            "worktree_hash": None,
             "worktree_changed": False,
             "should_block": False,
             "block_reason": None,
@@ -473,6 +697,8 @@ def run_command_pruned(
             cb_state = state_db.get_circuit_breaker_state(
                 display_cmd, session_id=session_id, cwd=target_cwd
             )
+            if isinstance(cb_state.get("worktree_hash"), str):
+                pre_wt_hash = cb_state["worktree_hash"]
         except Exception as exc:
             logger.warning("Failed to query circuit breaker state for %r: %s", display_cmd, exc)
 
@@ -492,10 +718,10 @@ def run_command_pruned(
                 logger.warning("Failed to emit circuit breaker telemetry: %s", exc)
 
             if block_reason == "thrash":
-                same_count = cb_state.get("same_error_strikes", 2)
-                edit_count = cb_state.get("same_error_edits", 1)
+                same_count = int(cb_state.get("same_error_strikes", 3))
+                edit_count = int(cb_state.get("same_error_edits", 1))
                 halt_lines = [
-                    f"🚨 [CIRCUIT BREAKER TRIPPED: Same-error thrash blocked on Strike 3 (prior error {hash_ref})]",
+                    f"🚨 [CIRCUIT BREAKER TRIPPED: Same-error thrash blocked before Attempt {same_count + 1} (prior error {hash_ref})]",
                     f"Your edits did not change this failure ({same_count} consecutive identical errors across {edit_count} edit(s)).",
                     "Execution halted before spawning child process. Stop editing blindly and inspect the cached error log via:",
                     f'bouncer_peek("{hash_ref}")',
@@ -508,46 +734,60 @@ def run_command_pruned(
                     f'bouncer_peek("{hash_ref}")',
                 ]
             if prev_snip:
-                halt_lines.append(f"\nLast recorded error snippet:\n{prev_snip[:300]}")
+                halt_lines.append(f"\nLast recorded error snippet:\n{sanitize_secrets(str(prev_snip))[:300]}")
             if receipt:
                 halt_lines.append(f"\n{receipt}")
             return ("\n".join(halt_lines), 1)
 
-    # Execute child process with shell=False
+    # Execute child process with shell=False and stdin=DEVNULL so child can never hijack MCP JSON-RPC stdin
+    timed_out = False
     try:
         proc = subprocess.run(
             argv,
             cwd=target_cwd,
             shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=eff_timeout,
         )
+        raw_stdout = proc.stdout or ""
+        raw_stderr = proc.stderr or ""
+        exit_code = proc.returncode
     except FileNotFoundError:
         return (f"❌ [Command Not Found]: {argv[0]}", 127)
-    except subprocess.TimeoutExpired:
-        return (f"⏱️ [Command Timed Out after {eff_timeout}s]: {display_cmd}", 124)
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        raw_stdout = _coerce_timeout_stream(exc.stdout)
+        raw_stderr = _coerce_timeout_stream(exc.stderr)
+        exit_code = 124
     except Exception as exc:
         logger.warning("Subprocess execution failed for %r: %s", display_cmd, exc)
         return (f"❌ [Command Execution Error]: {exc}", 1)
 
-    raw_stdout = proc.stdout or ""
-    raw_stderr = proc.stderr or ""
-    exit_code = proc.returncode
     raw_combined_output = raw_stdout + (("\n" + raw_stderr) if raw_stderr else "")
 
     if disabled:
+        if timed_out:
+            prefix = f"⏱️ [Command Timed Out after {eff_timeout}s]: {display_cmd}"
+            return (f"{prefix}\n{raw_combined_output}".strip(), 124)
         return (raw_combined_output, exit_code)
 
     combined_raw = (raw_stdout + ("\n--- STDERR ---\n" + raw_stderr if raw_stderr else "")).strip()
-    raw_char_count = len(combined_raw)
+    if timed_out:
+        timeout_banner = f"[TIMEOUT after {eff_timeout}s]"
+        combined_raw = f"{combined_raw}\n{timeout_banner}".strip() if combined_raw else timeout_banner
 
-    # Strict fail-open caching, circuit breaker recording, telemetry, and metering
+    sanitized_cmd = sanitize_secrets(display_cmd)
+    sanitized_raw = sanitize_secrets(combined_raw)
+    raw_char_count = len(sanitized_raw)
+
+    # Strict fail-open caching (sanitized before hitting disk), circuit breaker recording, telemetry, and metering
     hash_id, cache_file = cache_command_output(
-        display_cmd,
-        combined_raw,
+        sanitized_cmd,
+        sanitized_raw,
         exit_code=exit_code,
         cwd=target_cwd,
     )
@@ -565,7 +805,12 @@ def run_command_pruned(
     same_error_edits = 0
     try:
         attempt_state = state_db.record_command_attempt_state(
-            display_cmd, exit_code, combined_raw, session_id=session_id, cwd=target_cwd
+            sanitized_cmd,
+            exit_code,
+            sanitized_raw,
+            session_id=session_id,
+            cwd=target_cwd,
+            pre_worktree_hash=pre_wt_hash,
         )
         strikes = int(attempt_state.get("strikes", 0))
         same_error_strikes = int(attempt_state.get("same_error_strikes", 0))
@@ -575,12 +820,14 @@ def run_command_pruned(
 
     try:
         state_db.record_execution_telemetry(
-            display_cmd, exit_code, combined_raw[:500], session_id=session_id
+            sanitized_cmd, exit_code, sanitized_raw[:500], session_id=session_id
         )
     except Exception as exc:
         logger.warning("Failed to record execution telemetry in StateDB: %s", exc)
 
-    pruned_body = _prune_output(combined_raw, exit_code, display_cmd, hash_id, argv=argv)
+    pruned_body = _prune_output(sanitized_raw, exit_code, sanitized_cmd, hash_id, argv=argv)
+    if timed_out:
+        pruned_body = f"⏱️ [Command Timed Out after {eff_timeout}s]: {sanitized_cmd}\n{pruned_body}"
     chars_out = len(pruned_body)
 
     guard_suffix = ""
@@ -619,12 +866,17 @@ def run_command_pruned(
     if strikes == 2:
         breaker_alert = (
             "⚠️ [TokenBouncer Warning: Identical error signature repeated (2/3 strikes). "
-            "Next identical failure trips the Circuit Breaker. Pause and inspect root cause.]\n\n"
+            "Next untouched repeat trips the Circuit Breaker. Edit code to fix or inspect root cause.]\n\n"
+        )
+    elif same_error_strikes >= 3 and same_error_edits >= 1:
+        breaker_alert = (
+            "⚠️ [TokenBouncer Warning: Your edits did not change the error signature (3/3 thrash strikes). "
+            "Next attempt will be halted by Thrash Guard. Inspect the cached error log first.]\n\n"
         )
     elif same_error_strikes == 2 and same_error_edits >= 1:
         breaker_alert = (
             "⚠️ [TokenBouncer Warning: Your edit did not change the error signature (2/3 thrash strikes). "
-            "Next attempt will be blocked by the Circuit Breaker. Inspect the cached error log first.]\n\n"
+            "One more new edit is allowed before Thrash Guard halts.]\n\n"
         )
 
     footer_parts = []
@@ -644,43 +896,50 @@ def _prune_output(
     argv: Optional[Sequence[str]] = None,
 ) -> str:
     """
-    Applies deterministic pruning rules:
+    Applies deterministic pruning rules with strict per-line and total byte/char caps:
     - If exit_code == 0 and command is a test runner with a recognized summary: return summary + #hash.
-    - If exit_code == 0 otherwise: return full output up to 150 lines, or head(50) + tail(50) + #hash.
-    - If exit_code != 0: extract traceback, FAILED assertions, or last 30 lines + #hash hint.
+    - If exit_code == 0 otherwise: return full output up to 150 lines, or head(50) + tail(50) + #hash,
+      with every line capped to MAX_PRUNE_LINE_CHARS and total output capped to MAX_PRUNED_OUTPUT_BYTES.
+    - If exit_code != 0: extract pytest assertions (`>`, `assert`, `E   `), core traceback frames,
+      or relevant error lines + #hash hint.
     """
-    all_lines = [line.rstrip() for line in raw_text.splitlines()]
+    all_lines = [_truncate_prune_line(line) for line in raw_text.splitlines()]
     non_empty_lines = [line for line in all_lines if line.strip()]
+    budget_hint = f'call bouncer_peek("#{hash_id}") for full log'
 
     if exit_code == 0:
         cmd_for_check: Union[str, Sequence[str]] = argv if argv is not None else command
         if is_test_runner_command(cmd_for_check):
             test_summary = _find_test_summary(non_empty_lines, argv=argv)
             if test_summary:
-                return f"✅ [Command Succeeded: exit 0 | #{hash_id}]\n{test_summary}"
+                out = f"✅ [Command Succeeded: exit 0 | #{hash_id}]\n{_truncate_prune_line(test_summary)}"
+                return _enforce_output_budget(out, MAX_PRUNED_OUTPUT_CHARS, MAX_PRUNED_OUTPUT_BYTES, budget_hint)
 
         if len(all_lines) <= 150:
             if not all_lines:
                 return "✅ [Command Succeeded: exit 0]"
-            return "✅ [Command Succeeded: exit 0]\n" + "\n".join(all_lines)
+            out = "✅ [Command Succeeded: exit 0]\n" + "\n".join(all_lines)
+            return _enforce_output_budget(out, MAX_PRUNED_OUTPUT_CHARS, MAX_PRUNED_OUTPUT_BYTES, budget_hint)
 
         omitted = len(all_lines) - 100
         head = "\n".join(all_lines[:50])
         tail = "\n".join(all_lines[-50:])
-        return (
+        out = (
             f"✅ [Command Succeeded: exit 0 | {len(all_lines)} lines total]\n"
             f"{head}\n"
             f'... [{omitted} lines omitted — inspect full output via bouncer_peek("#{hash_id}")] ...\n'
             f"{tail}"
         )
+        return _enforce_output_budget(out, MAX_PRUNED_OUTPUT_CHARS, MAX_PRUNED_OUTPUT_BYTES, budget_hint)
 
     failing_context = _extract_failing_context(non_empty_lines) if non_empty_lines else "(no output)"
-    return (
+    out = (
         f"❌ [Command Failed: exit {exit_code}]\n"
         f"=== Extracted Error / Relevant Lines ===\n"
         f"{failing_context}\n\n"
         f'💡 [Need full context? Call bouncer_peek("#{hash_id}") or bouncer_peek("#{hash_id}", grep="...")]'
     )
+    return _enforce_output_budget(out, MAX_PRUNED_OUTPUT_CHARS, MAX_PRUNED_OUTPUT_BYTES, budget_hint)
 
 
 def _find_test_summary(lines: Sequence[str], argv: Optional[Sequence[str]] = None) -> str:
@@ -705,17 +964,101 @@ def _find_test_summary(lines: Sequence[str], argv: Optional[Sequence[str]] = Non
     return ""
 
 
+_PYTEST_FAILURES_BANNER_RE = re.compile(r"^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}$")
+_PYTEST_SHORT_SUMMARY_RE = re.compile(r"^={3,}\s*short test summary info\s*={3,}$", re.IGNORECASE)
+_PYTEST_CAPTURED_BANNER_RE = re.compile(r"^-{3,}\s*Captured\s+.+-{3,}$")
+_PYTEST_TEST_HEADER_RE = re.compile(r"^_{3,}\s+.+\s+_{3,}$")
+_PYTEST_FINAL_BAR_RE = re.compile(r"^={3,}.*\b(?:failed|errors?)\b.*={3,}$", re.IGNORECASE)
+_TRACEBACK_FRAME_RE = re.compile(
+    r'^(?:\s*File\s+"[^"]+",\s+line\s+\d+|\S+\.py:\d+:\s*\S*)'
+)
+
+
 def _extract_failing_context(lines: Sequence[str]) -> str:
-    """Extracts tracebacks, assertion errors, or the last 30 lines on failure."""
+    """
+    Extracts pytest assertions (`> ...`, `assert`, `E   ...`), core traceback frames,
+    and failure summaries without discarding the FAILURES block when `FAILED ` summary lines follow.
+    """
+    if not lines:
+        return "(no output)"
+
+    # 1. Structured pytest FAILURES / ERRORS extraction (preserves assert, E   , and frames)
+    banner_indices = [i for i, l in enumerate(lines) if _PYTEST_FAILURES_BANNER_RE.match(l.strip())]
+    has_pytest_error_lines = any(l.startswith("E   ") or l.startswith(">   ") for l in lines)
+    if banner_indices or has_pytest_error_lines:
+        start_at = banner_indices[0] if banner_indices else 0
+        kept: List[str] = []
+        in_captured_noise = False
+        captured_lines_kept = 0
+
+        for idx in range(start_at, len(lines)):
+            line = lines[idx]
+            stripped = line.strip()
+
+            if _PYTEST_SHORT_SUMMARY_RE.match(stripped) or _PYTEST_TEST_HEADER_RE.match(stripped):
+                in_captured_noise = False
+                captured_lines_kept = 0
+                kept.append(line)
+                continue
+
+            if _PYTEST_CAPTURED_BANNER_RE.match(stripped):
+                in_captured_noise = True
+                captured_lines_kept = 0
+                kept.append(line)
+                continue
+
+            if _PYTEST_FINAL_BAR_RE.match(stripped) or stripped.startswith(("FAILED ", "ERROR ")):
+                in_captured_noise = False
+                kept.append(line)
+                continue
+
+            if in_captured_noise:
+                if captured_lines_kept < 4:
+                    kept.append(line)
+                    captured_lines_kept += 1
+                elif captured_lines_kept == 4:
+                    kept.append("... [captured output truncated] ...")
+                    captured_lines_kept += 1
+                continue
+
+            if (
+                _PYTEST_FAILURES_BANNER_RE.match(stripped)
+                or line.startswith(("E   ", "E\t", ">   ", ">\t", "> "))
+                or "assert " in stripped
+                or "AssertionError" in stripped
+                or "Traceback (most recent call last):" in stripped
+                or _TRACEBACK_FRAME_RE.match(line)
+            ):
+                # Also include 1 preceding source line before `>` if not already present
+                if line.startswith((">   ", ">\t", "> ")) and idx > start_at:
+                    prev_line = lines[idx - 1]
+                    if prev_line not in kept[-2:]:
+                        kept.append(prev_line)
+                kept.append(line)
+            elif banner_indices and len(kept) < 60:
+                kept.append(line)
+
+        if len(kept) > 65:
+            kept = kept[:45] + ["... [additional failure lines omitted] ..."] + kept[-18:]
+        if kept:
+            return "\n".join(kept)
+
+    # 2. Standard Python Traceback (keep head + tail frames + final exception/assert lines)
     traceback_indices = [i for i, l in enumerate(lines) if "Traceback (most recent call last):" in l]
     if traceback_indices:
         last_tb = traceback_indices[-1]
-        return "\n".join(lines[last_tb : last_tb + 30])
+        tb_slice = list(lines[last_tb:])
+        if len(tb_slice) <= 40:
+            return "\n".join(tb_slice)
+        return "\n".join(tb_slice[:15] + ["... [intermediate frames omitted] ..."] + tb_slice[-20:])
 
+    # 3. Generic test runner / compiler failure lines + tail
     failure_indices = [i for i, l in enumerate(lines) if "=== FAILURES ===" in l or "FAILED " in l]
     if failure_indices:
-        idx = failure_indices[-1]
-        return "\n".join(lines[max(0, idx - 2) : min(len(lines), idx + 28)])
+        idx = failure_indices[0]
+        window = list(lines[max(0, idx - 2) : min(len(lines), idx + 30)])
+        tail = [l for l in lines[-10:] if l not in window]
+        return "\n".join(window + tail)
 
     return "\n".join(lines[-30:])
 
@@ -851,24 +1194,32 @@ def peek_target(
     raw_text = "".join(raw_lines)
     raw_chars = len(raw_text)
     raw_bytes = len(raw_text.encode("utf-8", errors="replace"))
+    resolved_file_key: Optional[str] = target_path if not is_hash else None
 
-    def _record_peek_telemetry(out_text: str) -> None:
-        if is_hash or clean_target.startswith("#"):
-            return
-        try:
-            out_chars = len(out_text)
-            out_bytes = len(out_text.encode("utf-8", errors="replace"))
-            GLOBAL_METER.record(
-                raw_chars,
-                out_chars,
-                tool="bouncer_peek",
-                target=clean_target,
-                bytes_in=raw_bytes,
-                bytes_out=out_bytes,
-                cwd=str(stats_root) if stats_root is not None else cwd,
-            )
-        except Exception as exc:
-            logger.warning("Failed to record bouncer_peek telemetry for %s: %s", clean_target, exc)
+    def _finalize_peek_output(out_text: str) -> str:
+        capped_out = _enforce_output_budget(
+            out_text,
+            MAX_PEEK_OUTPUT_CHARS,
+            MAX_PEEK_OUTPUT_BYTES,
+            "narrow your line range or grep",
+        )
+        if not (is_hash or clean_target.startswith("#")):
+            try:
+                out_chars = len(capped_out)
+                out_bytes = len(capped_out.encode("utf-8", errors="replace"))
+                GLOBAL_METER.record(
+                    raw_chars,
+                    out_chars,
+                    tool="bouncer_peek",
+                    target=clean_target,
+                    bytes_in=raw_bytes,
+                    bytes_out=out_bytes,
+                    cwd=str(stats_root) if stats_root is not None else cwd,
+                    file_key=resolved_file_key,
+                )
+            except Exception as exc:
+                logger.warning("Failed to record bouncer_peek telemetry for %s: %s", clean_target, exc)
+        return capped_out
 
     # Multi-slice support: [[start1, end1], [start2, end2], ...] (up to 4 slices, max 180 lines total)
     is_multi_slice = False
@@ -936,8 +1287,7 @@ def peek_target(
             f"{output_text.rstrip()}\n"
             f"---------------------------------------------------"
         )
-        _record_peek_telemetry(result)
-        return result
+        return _finalize_peek_output(result)
 
     # Grep-only mode: when grep is provided and lines is None (or blank string), return ±2 context hunks
     lines_omitted = lines is None or (isinstance(lines, str) and not lines.strip())
@@ -952,8 +1302,7 @@ def peek_target(
                 f"(No matching lines found)\n"
                 f"---------------------------------------------------"
             )
-            _record_peek_telemetry(result)
-            return result
+            return _finalize_peek_output(result)
 
         merged_hunks: List[Tuple[int, int]] = []
         for m_idx in match_indices:
@@ -996,8 +1345,7 @@ def peek_target(
             f"{output_text.rstrip()}\n"
             f"---------------------------------------------------"
         )
-        _record_peek_telemetry(result)
-        return result
+        return _finalize_peek_output(result)
 
     # Single-slice range if requested
     start_idx = 0
@@ -1053,5 +1401,4 @@ def peek_target(
         f"{output_text.rstrip()}\n"
         f"---------------------------------------------------"
     )
-    _record_peek_telemetry(result)
-    return result
+    return _finalize_peek_output(result)

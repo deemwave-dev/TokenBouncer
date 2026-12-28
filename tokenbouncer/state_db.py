@@ -54,14 +54,35 @@ def _resolve_strike_session_id(session_id: Optional[str]) -> str:
     return "default"
 
 
+_IGNORED_FINGERPRINT_DIRS = frozenset({
+    ".git",
+    ".tokenbouncer",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+})
+_MAX_UNTRACKED_FINGERPRINT_FILES = 200
+_MAX_UNTRACKED_HASH_BYTES = 262_144
+
+
+def _is_ignored_fingerprint_relpath(rel_path: str) -> bool:
+    norm = rel_path.strip().replace("\\", "/")
+    if not norm:
+        return True
+    parts = [p for p in norm.split("/") if p and p != "."]
+    return any(p in _IGNORED_FINGERPRINT_DIRS for p in parts)
+
+
 def compute_working_tree_fingerprint(cwd: Optional[str] = None) -> str:
-    """Return a 12-char sha256 digest of git status + diff, or '' if not in a git repo."""
+    """Return a 12-char sha256 digest of git status + diff + untracked file contents, or '' if not in a git repo."""
     target_cwd = str(cwd) if cwd else os.getcwd()
     try:
         status_proc = subprocess.run(
             ["git", "status", "--porcelain"],
             cwd=target_cwd,
             shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -74,6 +95,7 @@ def compute_working_tree_fingerprint(cwd: Optional[str] = None) -> str:
             ["git", "diff", "--no-ext-diff"],
             cwd=target_cwd,
             shell=False,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -82,6 +104,14 @@ def compute_working_tree_fingerprint(cwd: Optional[str] = None) -> str:
         )
         if diff_proc.returncode != 0:
             return ""
+        untracked_proc = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+            cwd=target_cwd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=2.0,
+        )
     except FileNotFoundError as exc:
         logger.debug("git executable unavailable for working-tree fingerprint: %s", exc)
         return ""
@@ -89,7 +119,44 @@ def compute_working_tree_fingerprint(cwd: Optional[str] = None) -> str:
         logger.warning("Failed to compute working-tree fingerprint in %s: %s", target_cwd, exc)
         return ""
 
-    combined = f"{status_proc.stdout}\n---\n{diff_proc.stdout}"
+    filtered_status_lines = []
+    for line in status_proc.stdout.splitlines():
+        rel_candidate = line[3:].strip().strip('"') if len(line) > 3 else line.strip()
+        if " -> " in rel_candidate:
+            rel_candidate = rel_candidate.split(" -> ", 1)[-1].strip().strip('"')
+        if not _is_ignored_fingerprint_relpath(rel_candidate):
+            filtered_status_lines.append(line)
+
+    untracked_hashes = []
+    if untracked_proc.returncode == 0 and untracked_proc.stdout:
+        raw_paths = [
+            entry.decode("utf-8", errors="replace")
+            for entry in untracked_proc.stdout.split(b"\x00")
+            if entry
+        ]
+        base_dir = Path(target_cwd)
+        count = 0
+        for rel_p in sorted(raw_paths):
+            if _is_ignored_fingerprint_relpath(rel_p):
+                continue
+            full_p = base_dir / rel_p
+            try:
+                st = full_p.stat()
+                if not full_p.is_file():
+                    continue
+                with open(full_p, "rb") as fh:
+                    sample = fh.read(_MAX_UNTRACKED_HASH_BYTES)
+                content_digest = hashlib.sha256(sample).hexdigest()[:16]
+                untracked_hashes.append(f"{rel_p}:{st.st_size}:{content_digest}")
+                count += 1
+                if count >= _MAX_UNTRACKED_FINGERPRINT_FILES:
+                    break
+            except OSError:
+                continue
+
+    status_block = "\n".join(filtered_status_lines)
+    untracked_block = "\n".join(untracked_hashes)
+    combined = f"{status_block}\n---\n{diff_proc.stdout}\n---\n{untracked_block}"
     return hashlib.sha256(combined.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
@@ -396,6 +463,7 @@ class StateDB:
         worktree_hash: Optional[str] = None,
         cwd: Optional[str] = None,
         now: Optional[float] = None,
+        pre_worktree_hash: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Records command attempt in SQLite scoped by session, working-tree hash, and TTL.
@@ -405,15 +473,9 @@ class StateDB:
         sid = _resolve_strike_session_id(session_id)
         cmd_norm = self.normalize_command(command)
         current_ts = time.time() if now is None else float(now)
-        effective_cwd = self._resolve_worktree_cwd(cwd)
-        wt_hash = (
-            compute_working_tree_fingerprint(effective_cwd)
-            if worktree_hash is None
-            else str(worktree_hash)
-        )
 
         if exit_code == 0:
-            # Command succeeded: reset strikes for this (session, command)
+            # Command succeeded: reset strikes for this (session, command) without spawning git
             with self._get_connection(cwd=cwd) as conn:
                 conn.execute(
                     "DELETE FROM circuit_breaker WHERE session_id = ? AND cmd_normalized = ?",
@@ -426,6 +488,14 @@ class StateDB:
                 "error_hash": "",
                 "tripped": False,
             }
+
+        effective_cwd = self._resolve_worktree_cwd(cwd)
+        wt_hash = (
+            compute_working_tree_fingerprint(effective_cwd)
+            if worktree_hash is None
+            else str(worktree_hash)
+        )
+        compare_wt_hash = wt_hash if pre_worktree_hash is None else str(pre_worktree_hash)
 
         # Command failed: compute normalized error and stable hash
         error_hash, norm_error = self.compute_error_hash(command, error_text)
@@ -446,7 +516,7 @@ class StateDB:
                 has_active_same_error = (
                     (not is_expired) and (prev_same > 0) and (row["error_hash"] == error_hash)
                 )
-                worktree_changed = (row["worktree_hash"] or "") != wt_hash
+                worktree_changed = (row["worktree_hash"] or "") != compare_wt_hash
                 if has_active_same_error:
                     same_error_strikes = prev_same + 1
                     if worktree_changed:
@@ -510,6 +580,7 @@ class StateDB:
         worktree_hash: Optional[str] = None,
         cwd: Optional[str] = None,
         now: Optional[float] = None,
+        pre_worktree_hash: Optional[str] = None,
     ) -> Tuple[int, str, bool]:
         """
         Records command attempt in SQLite scoped by session, working-tree hash, and TTL.
@@ -523,6 +594,7 @@ class StateDB:
             worktree_hash=worktree_hash,
             cwd=cwd,
             now=now,
+            pre_worktree_hash=pre_worktree_hash,
         )
         return (int(state["strikes"]), str(state["error_hash"]), bool(state["tripped"]))
 
@@ -537,26 +609,31 @@ class StateDB:
         """
         Returns structured circuit breaker state for (session_id, normalized_cmd)
         respecting TTL, worktree changes, and cross-edit same-error thrashing.
+
+        Behavior:
+        - Untouched repeat breaker ("repeat"): blocks before Attempt 3 when the workspace
+          has NOT changed since the previous failure and >= 2 consecutive identical
+          failures are already recorded.
+        - Same-error Thrash Guard ("thrash"): when the user/agent makes a genuinely new
+          code edit after 2 failures, Attempt 3 is ALLOWED to run so a valid fix can pass.
+          If blind edits still produce 3 consecutive identical normalized failures
+          (`same_error_strikes >= 3` and `same_error_edits >= 1`), blocks pre-execution
+          before Attempt 4 until `bouncer_peek("#<hash>")` or `tokenbouncer reset`.
         """
+        sid = _resolve_strike_session_id(session_id)
+        normalized_cmd = self.normalize_command(command)
+        current_ts = time.time() if now is None else float(now)
         empty_state: Dict[str, Any] = {
             "strikes": 0,
             "same_error_strikes": 0,
             "same_error_edits": 0,
             "hash_id": None,
             "error_snippet": None,
+            "worktree_hash": None if worktree_hash is None else str(worktree_hash),
             "worktree_changed": False,
             "should_block": False,
             "block_reason": None,
         }
-        sid = _resolve_strike_session_id(session_id)
-        normalized_cmd = self.normalize_command(command)
-        current_ts = time.time() if now is None else float(now)
-        effective_cwd = self._resolve_worktree_cwd(cwd)
-        wt_hash = (
-            compute_working_tree_fingerprint(effective_cwd)
-            if worktree_hash is None
-            else str(worktree_hash)
-        )
         with self._get_connection(cwd=cwd) as conn:
             row = conn.execute(
                 """
@@ -574,6 +651,14 @@ class StateDB:
             if (current_ts - float(row["last_seen"])) > STRIKE_TTL_SECONDS:
                 return empty_state
 
+            effective_cwd = self._resolve_worktree_cwd(cwd)
+            wt_hash = (
+                compute_working_tree_fingerprint(effective_cwd)
+                if worktree_hash is None
+                else str(worktree_hash)
+            )
+            empty_state["worktree_hash"] = wt_hash
+
             worktree_changed = (row["worktree_hash"] or "") != wt_hash
             untouched_strikes = 0 if worktree_changed else int(row["strikes"])
             same_error_strikes = int(row["same_error_strikes"] or row["strikes"] or 0)
@@ -582,10 +667,10 @@ class StateDB:
             if same_error_strikes == 0:
                 return empty_state
 
-            if same_error_strikes >= 2 and same_error_edits >= 1:
+            if same_error_strikes >= 3 and same_error_edits >= 1:
                 should_block = True
                 block_reason: Optional[str] = "thrash"
-            elif untouched_strikes >= 2:
+            elif not worktree_changed and (untouched_strikes >= 2 or same_error_strikes >= 2):
                 should_block = True
                 block_reason = "repeat"
             else:
@@ -598,6 +683,7 @@ class StateDB:
                 "same_error_edits": same_error_edits,
                 "hash_id": row["hash_id"] or None,
                 "error_snippet": row["error_snippet"] or None,
+                "worktree_hash": wt_hash,
                 "worktree_changed": worktree_changed,
                 "should_block": should_block,
                 "block_reason": block_reason,

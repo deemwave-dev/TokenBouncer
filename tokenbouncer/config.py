@@ -27,11 +27,48 @@ _SENSITIVE_FILENAMES = {
     "id_ed25519",
     "id_ecdsa",
     "id_dsa",
+    ".env",
+    ".envrc",
     ".netrc",
     ".npmrc",
     ".pypirc",
     ".git-credentials",
+    ".htpasswd",
+    ".pgpass",
+    ".my.cnf",
+    ".s3cfg",
+    ".secrets",
+    "credentials.json",
+    "credentials.yaml",
+    "credentials.yml",
+    "client_secret.json",
+    "client_secrets.json",
+    "service-account.json",
+    "service_account.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.json",
+    "secrets.toml",
+    "secret.yaml",
+    "secret.yml",
+    "secret.json",
+    "vault.yaml",
+    "vault.yml",
+    "kubeconfig",
+    "terraform.tfstate",
+    "terraform.tfstate.backup",
 }
+_SENSITIVE_EXTENSIONS = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".ppk",
+    ".keystore",
+    ".jks",
+    ".kdbx",
+    ".ovpn",
+)
 _SENSITIVE_TWO_SEGMENT_PATHS = {
     (".config", "gh"),
     (".config", "gcloud"),
@@ -179,9 +216,15 @@ def _is_sensitive_path(path: Path) -> bool:
     if not segments:
         return False
     for seg in segments:
-        if seg == ".env" or (seg.startswith(".env.") and seg != ".env.example"):
+        if seg == ".env.example":
+            continue
+        if seg == ".env" or seg.startswith(".env.") or seg.endswith(".env") or ".env." in seg:
             return True
         if seg in _SENSITIVE_DIR_PARTS or seg in _SENSITIVE_FILENAMES:
+            return True
+        if seg.endswith(_SENSITIVE_EXTENSIONS):
+            return True
+        if seg.startswith("client_secret") and seg.endswith(".json"):
             return True
     for i in range(len(segments) - 1):
         if (segments[i], segments[i + 1]) in _SENSITIVE_TWO_SEGMENT_PATHS:

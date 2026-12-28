@@ -185,11 +185,11 @@ class TestSprint4(unittest.TestCase):
             self.assertIn('window.applyLiveStats = function(data)', html)
             self.assertIn('latestEventKey !== currentStats.lastEventKey', html)
 
-            # Honest metrics: calls=3, blocked_loops=1 -> 3*15 + 120 = 165s -> "2m"
+            # Honest conservative metrics: 2368 tokens (~4s) + 1 blocked loop (60s) = 64s -> "1m"
             self.assertIn("est. @ $3/1M tokens", html)
             self.assertIn("Est. Time Saved", html)
             self.assertIn("est. wall-clock time", html)
-            self.assertIn("2m", html)
+            self.assertIn("1m", html)
             self.assertNotIn("AI Quota Extended", html)
             self.assertNotIn("quota_hours_rescued", html)
             self.assertNotIn("3-Stage Optimization Benchmark", html)

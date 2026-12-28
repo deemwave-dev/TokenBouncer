@@ -54,6 +54,8 @@ except ImportError as exc:
 
 
 MAX_UNCOMPRESSED_LINES = 120
+MAX_UNCOMPRESSED_CHARS = 16_000
+MAX_LINE_CHARS = 500
 HEAD_LINES = 40
 TAIL_LINES = 40
 
@@ -149,7 +151,9 @@ def _extract_stdout_for_compression(data: dict, raw_output: str) -> str:
     raw = _extract_raw_tool_response(data)
     if isinstance(raw, dict):
         stdout_val = raw.get("stdout")
-        if isinstance(stdout_val, str) and len(stdout_val.splitlines()) > MAX_UNCOMPRESSED_LINES:
+        if isinstance(stdout_val, str) and (
+            len(stdout_val.splitlines()) > MAX_UNCOMPRESSED_LINES or len(stdout_val) > MAX_UNCOMPRESSED_CHARS
+        ):
             return stdout_val
     return raw_output
 
@@ -195,8 +199,11 @@ def main() -> int:
             except Exception as exc:
                 logger.warning("PostToolUse circuit breaker reset failed: %s", exc)
 
-            lines_to_compress = _extract_stdout_for_compression(data, raw_output).splitlines()
-            if len(lines_to_compress) <= MAX_UNCOMPRESSED_LINES:
+            source_to_compress = _extract_stdout_for_compression(data, raw_output)
+            lines_to_compress = source_to_compress.splitlines()
+            exceeds_lines = len(lines_to_compress) > MAX_UNCOMPRESSED_LINES
+            exceeds_chars = len(source_to_compress) > MAX_UNCOMPRESSED_CHARS
+            if not exceeds_lines and not exceeds_chars:
                 return 0
 
             # Cache full raw output before head+tail compression (fail-open: never emit dead #hash)
@@ -223,15 +230,26 @@ def main() -> int:
             except Exception as exc:
                 logger.warning("PostToolUse record_cached_log failed: %s", exc)
 
-            omitted = len(lines_to_compress) - (HEAD_LINES + TAIL_LINES)
-            head_block = "\n".join(lines_to_compress[:HEAD_LINES])
-            tail_block = "\n".join(lines_to_compress[-TAIL_LINES:])
-            compressed_text = (
-                f"{head_block}\n"
-                f"... [TokenBouncer: compressed {omitted} lines | full log cached as #{hash_id} "
-                f'— call bouncer_peek("#{hash_id}") to inspect] ...\n'
-                f"{tail_block}"
-            )
+            def _cap_line(ln: str) -> str:
+                return (ln[:MAX_LINE_CHARS] + "… [truncated]") if len(ln) > MAX_LINE_CHARS else ln
+
+            if exceeds_lines:
+                omitted = len(lines_to_compress) - (HEAD_LINES + TAIL_LINES)
+                head_block = "\n".join(_cap_line(ln) for ln in lines_to_compress[:HEAD_LINES])
+                tail_block = "\n".join(_cap_line(ln) for ln in lines_to_compress[-TAIL_LINES:])
+                compressed_text = (
+                    f"{head_block}\n"
+                    f"... [TokenBouncer: compressed {omitted} lines | full log cached as #{hash_id} "
+                    f'— call bouncer_peek("#{hash_id}") to inspect] ...\n'
+                    f"{tail_block}"
+                )
+            else:
+                capped_lines = "\n".join(_cap_line(ln) for ln in lines_to_compress)
+                compressed_text = (
+                    f"{capped_lines[:MAX_UNCOMPRESSED_CHARS]}\n"
+                    f"... [TokenBouncer: compressed {len(source_to_compress):,} chars | full log cached as #{hash_id} "
+                    f'— call bouncer_peek("#{hash_id}") to inspect] ...'
+                )
 
             output_payload = {
                 "hookSpecificOutput": {

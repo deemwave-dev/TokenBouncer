@@ -32,12 +32,15 @@ except ImportError as exc:
     logger.warning("Could not import tokenbouncer.config.get_logger: %s", exc)
 
 try:
-    from tokenbouncer.meter import is_tokenbouncer_disabled
+    from tokenbouncer.meter import is_tokenbouncer_disabled, sanitize_secrets
 except ImportError as exc:
     logger.warning("Could not import is_tokenbouncer_disabled: %s", exc)
 
     def is_tokenbouncer_disabled(prompt_text=None):
         return False
+
+    def sanitize_secrets(text: str) -> str:
+        return text
 
 try:
     from tokenbouncer.hooks.tokenbouncer_pretooluse import is_tokenbouncer_project
@@ -146,27 +149,28 @@ def main() -> int:
         if not command or is_tokenbouncer_disabled(command):
             return 0
 
-        raw_error = _extract_error_text(data)
+        raw_error = sanitize_secrets(_extract_error_text(data))
+        sanitized_cmd = sanitize_secrets(command)
         exit_code = _extract_exit_code(data)
         effective_cwd = cwd or None
 
         with _with_cwd(cwd):
-            # 1. Cache full raw error log (fail-open; never emit dead #hash references)
+            # 1. Cache full sanitized error log (fail-open; never emit dead #hash references)
             try:
                 from tokenbouncer.cli_interceptor import cache_command_output
                 hash_id, log_path = cache_command_output(
-                    command, raw_error, exit_code=exit_code, cwd=effective_cwd
+                    sanitized_cmd, raw_error, exit_code=exit_code, cwd=effective_cwd
                 )
                 if log_path is None:
                     logger.warning(
                         "PostToolUseFailure failed to cache raw error log for %r; skipping cached log registration",
-                        command,
+                        sanitized_cmd,
                     )
                 else:
                     try:
                         from tokenbouncer.state_db import StateDB
                         StateDB(cwd=effective_cwd).record_cached_log(
-                            hash_id, str(log_path), command
+                            hash_id, str(log_path), sanitized_cmd
                         )
                     except Exception as exc:
                         logger.warning("PostToolUseFailure record_cached_log failed: %s", exc)
@@ -177,7 +181,7 @@ def main() -> int:
             try:
                 from tokenbouncer.state_db import StateDB
                 StateDB(cwd=effective_cwd).record_command_attempt(
-                    command,
+                    sanitized_cmd,
                     exit_code=exit_code,
                     error_text=raw_error,
                     session_id=session_id,
