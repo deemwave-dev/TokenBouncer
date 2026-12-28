@@ -783,13 +783,15 @@ def test_p2_deduplicated_per_file_roi_conservative_time_and_no_dead_uvx(
     assert calculate_est_time_saved_seconds(saved_tokens=0, blocked_loops=0) == 0
     assert calculate_est_time_saved_seconds(saved_tokens=2000, blocked_loops=1) == 64
 
-    # Verify zero dead `uvx` commands in dashboard.py, generated Dashboard.html, and README.md
+    # Verify live PyPI/uvx install commands and absolute README media URLs
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     dashboard_py_text = (REPO_ROOT / "tokenbouncer" / "dashboard.py").read_text(encoding="utf-8")
-    assert "uvx tokenbouncer" not in readme_text
-    assert "uvx tokenbouncer" not in dashboard_py_text
-    assert "pip install git+https://github.com/deemwave-dev/TokenBouncer.git" in readme_text
-    assert "pip install git+https://github.com/deemwave-dev/TokenBouncer.git" in dashboard_py_text
+    assert "uvx tokenbouncer init" in readme_text
+    assert "pip install tokenbouncer" in readme_text
+    assert "uvx tokenbouncer init" in dashboard_py_text
+    assert "pip install tokenbouncer" in dashboard_py_text
+    assert "https://raw.githubusercontent.com/deemwave-dev/TokenBouncer/main/assets/dashboard-preview.png" in readme_text
+    assert "https://img.shields.io/pypi/v/tokenbouncer" in readme_text
     assert "PowerShell" in readme_text
     assert "sandbox" in readme_text.lower()
 
@@ -797,5 +799,5 @@ def test_p2_deduplicated_per_file_roi_conservative_time_and_no_dead_uvx(
     monkeypatch.setattr(dashboard, "get_project_root", lambda: proj)
     monkeypatch.setattr(dashboard, "is_obsidian_enabled", lambda: False)
     dash_html = Path(dashboard.update_dashboard()).read_text(encoding="utf-8")
-    assert "uvx tokenbouncer" not in dash_html
-    assert "pip install git+https://github.com/deemwave-dev/TokenBouncer.git" in dash_html
+    assert "uvx tokenbouncer init" in dash_html
+    assert "pip install tokenbouncer" in dash_html

@@ -2916,18 +2916,20 @@ function drawCommandCard(ctx, x, y, w, h) {
   ctx.fillStyle = '#38bdf8';
   ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
   ctx.textAlign = 'left';
-  ctx.fillText("🎮 INSTALL:", x + 12, y + 18);
+  ctx.fillText("🎮 RUN:", x + 12, y + 20);
 
-  const installCmd = "pip install git+https://github.com/deemwave-dev/TokenBouncer.git";
   ctx.fillStyle = '#fef08a';
+  ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+  ctx.fillText("uvx tokenbouncer init", x + 12, y + 40);
+
+  ctx.fillStyle = '#cbd5e1';
   ctx.font = 'bold 7.6px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
-  ctx.fillText(installCmd.slice(0, 35), x + 12, y + 34);
-  ctx.fillText(installCmd.slice(35), x + 12, y + 46);
+  ctx.fillText("or: pip install tokenbouncer", x + 12, y + 54);
 
   ctx.fillStyle = '#e2e8f0';
   ctx.font = 'bold 7.5px ui-monospace, monospace';
-  ctx.fillText("GET IT: github.com/deemwave-", x + 12, y + 63);
-  ctx.fillText("dev/TokenBouncer", x + 12, y + 74);
+  ctx.fillText("GET IT: github.com/deemwave-", x + 12, y + 69);
+  ctx.fillText("dev/TokenBouncer", x + 12, y + 80);
 
   ctx.fillStyle = '#fbbf24';
   ctx.font = 'bold 8px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';

@@ -28,7 +28,7 @@ from tokenbouncer.config import get_logger
 try:
     from tokenbouncer import __version__
 except ImportError:
-    __version__ = "3.2.2"
+    __version__ = "3.2.3"
 
 logger = get_logger(__name__)
 

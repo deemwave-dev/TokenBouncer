@@ -1,16 +1,17 @@
-# 🛡️ TokenBouncer v3.2.2
+# 🛡️ TokenBouncer v3.2.3
 
 > **Local Context Protection, Loop Guard & Workspace Bouncer for AI Coding Agents**
 
+[![PyPI](https://img.shields.io/pypi/v/tokenbouncer)](https://pypi.org/project/tokenbouncer/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-emerald.svg)](https://python.org)
 [![CI](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml/badge.svg)](https://github.com/deemwave-dev/TokenBouncer/actions/workflows/ci.yml)
 
 AI coding agents act like hyperactive interns with your credit card—reading thousand-line files top-to-bottom, looping on the exact same error while editing the wrong code until your quota dies, and poking into `.env` files. **TokenBouncer** sits locally at the door as a **zero-LLM, zero-daemon bouncer**: it strips log and file noise before it hits your context window (while keeping sanitized logs saved locally one lookup away), stops untouched retry loops and cross-edit same-error thrash loops early, and blocks `.env`/secret files at the workspace boundary.
 
-![TokenBouncer Dashboard Preview](assets/dashboard-preview.png)
+![TokenBouncer Dashboard Preview](https://raw.githubusercontent.com/deemwave-dev/TokenBouncer/main/assets/dashboard-preview.png)
 
-TokenBouncer v3.2.2 is built to **cooperate with your editor and agent**, not fight them:
+TokenBouncer v3.2.3 is built to **cooperate with your editor and agent**, not fight them:
 
 - **Default-first MCP routing without lockouts:** Native editor tools (`Bash`, `Read`, `Grep`) remain available for dev servers, small files, and fallback—TokenBouncer never locks you out.
 - **Zero lost logs (even on timeouts):** Full command outputs (including partial stdout/stderr captured on `TimeoutExpired`) are sanitized of plaintext secrets and saved locally under `.tokenbouncer/cache/<hash>.log` (50-file ring buffer) one `#<hash>` lookup away.
@@ -33,13 +34,16 @@ TokenBouncer v3.2.2 is built to **cooperate with your editor and agent**, not fi
 
 ### 1. Install
 
-Install directly from GitHub in one line:
+Install from PyPI (or run directly with `uvx`):
 
 ```bash
-pip install git+https://github.com/deemwave-dev/TokenBouncer.git
+pip install tokenbouncer
+
+# Or zero-install initialize via uvx
+uvx tokenbouncer init
 ```
 
-If you cloned the repository locally, you can also use the 1-click platform installers (`./install.sh` on Linux/macOS, `install.command` on macOS, or `install.bat` on Windows), or install in editable mode for local development:
+To install the latest commit from source instead, use `pip install git+https://github.com/deemwave-dev/TokenBouncer.git`. If you cloned the repository locally, you can also use the 1-click platform installers (`./install.sh` on Linux/macOS, `install.command` on macOS, or `install.bat` on Windows), or install in editable mode for local development:
 
 ```bash
 git clone https://github.com/deemwave-dev/TokenBouncer.git
@@ -86,7 +90,7 @@ This regenerates `Dashboard.html` from your local stats, opens it automatically 
 
 ---
 
-## Core v3.2.2 Architecture & Capabilities
+## Core v3.2.3 Architecture & Capabilities
 
 ### 1. Lean 3-Tool MCP Surface
 
@@ -182,7 +186,7 @@ Configure optional features in `~/.tokenbouncer/config.json` or `.tokenbouncer/c
 | Desktop floating status band | `"band_enabled": true` | `TOKENBOUNCER_BAND_ENABLED=1` | Disabled |
 | Background update check notice | `"auto_update": true` | `TOKENBOUNCER_AUTO_UPDATE=1` | Disabled |
 
-Updates are always consent-gated: run `tokenbouncer update` manually to review incoming commits before applying (or run `pip install --upgrade git+https://github.com/deemwave-dev/TokenBouncer.git` for package installs).
+Updates are always consent-gated: run `tokenbouncer update` manually to review incoming commits before applying (or run `pip install --upgrade tokenbouncer` for package installs).
 
 ---
 
