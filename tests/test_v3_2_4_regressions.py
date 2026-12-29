@@ -264,6 +264,61 @@ def test_bouncer_run_blocks_non_git_path_traversal(tmp_path: Path) -> None:
     assert "Access Denied" not in out_ok
 
 
+def test_bouncer_run_posix_shlex_preserves_backslashes_for_guardrails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercises the POSIX (`os.name != 'nt'` / `shlex.split`) path even when running on Windows."""
+    import shlex
+
+    # 1. Verify _split_command_to_argv uses POSIX shlex when os.name != 'nt' (scoped context so Windows pathlib stays intact)
+    with monkeypatch.context() as m:
+        m.setattr(cli_interceptor.os, "name", "posix")
+        assert cli_interceptor._split_command_to_argv(r"ruff check ..\outside.py") == ["ruff", "check", "..outside.py"]
+        assert cli_interceptor._split_command_to_argv(r"C:\Windows\System32\cmd.exe /K echo hi") == [
+            "C:WindowsSystem32cmd.exe", "/K", "echo", "hi"
+        ]
+
+    # 2. Verify _normalize_exe_name handles Windows backslash paths on every platform
+    assert cli_interceptor._normalize_exe_name(r"C:\Windows\System32\cmd.exe") == "cmd"
+    assert cli_interceptor._normalize_exe_name("/usr/bin/python3") == "python3"
+
+    # 3. End-to-end run_command_pruned with POSIX shlex.split active
+    repo = tmp_path / "posix_repo"
+    _init_git_repo(repo)
+
+    def _posix_split(cmd):
+        if isinstance(cmd, (list, tuple)):
+            return [str(a) for a in cmd]
+        return shlex.split(cmd.strip(), posix=True)
+
+    monkeypatch.setattr(cli_interceptor, "_split_command_to_argv", _posix_split)
+
+    py_posix = sys.executable.replace("\\", "/")
+    blocked_commands = (
+        "cmd /c echo hi",
+        "CMD /C whoami",
+        "cmd.exe /c dir",
+        r"C:\Windows\System32\cmd.exe /K echo hi",
+        [r"C:\Windows\System32\cmd.exe", "/K", "echo", "hi"],
+        f'"{py_posix}" ../outside.py',
+        "pytest ../other_repo/tests",
+        r"ruff check ..\outside.py",
+        "ruff check --config=../pyproject.toml .",
+        r"ruff check --config=..\pyproject.toml .",
+        r"ruff check ..\outside.py it\'s",
+        r"pytest .ssh\id_rsa",
+    )
+    for bad in blocked_commands:
+        out, rc = cli_interceptor.run_command_pruned(bad, cwd=str(repo))
+        assert rc != 0, f"Expected POSIX guardrail block for {bad!r}, got rc={rc}, out={out!r}"
+        assert "Access Denied" in out, f"Expected Access Denied for {bad!r}, got {out!r}"
+
+    # Legitimate commands still parse and execute cleanly under POSIX splitting
+    out_log, rc_log = cli_interceptor.run_command_pruned('git log -n 1 --format="%H %s"', cwd=str(repo))
+    assert rc_log == 0
+    assert "Access Denied" not in out_log
+
+
 def test_bouncer_run_blocks_windows_batch_delayed_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     repo = tmp_path / "repo"
     _init_git_repo(repo)

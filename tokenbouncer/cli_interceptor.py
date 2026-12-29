@@ -583,9 +583,29 @@ def _split_command_to_argv(command: Union[str, Sequence[str]]) -> List[str]:
     return _split_windows_command_to_argv(text)
 
 
+def _split_backslash_preserving_argv(text: str) -> List[str]:
+    """
+    Split a command string while preserving literal backslashes so cooperative guardrails
+    on POSIX still detect Windows-style `C:\\...\\cmd.exe` and `..\\` traversal tokens
+    that `shlex.split(..., posix=True)` would otherwise strip.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return []
+    try:
+        return _split_windows_command_to_argv(stripped)
+    except ValueError:
+        try:
+            escaped = re.sub(r'\\(?=[^\s"\'\\])', r"\\\\", stripped)
+            return shlex.split(escaped, posix=True)
+        except ValueError:
+            return stripped.split()
+
+
 def _normalize_exe_name(token: str) -> str:
-    """Return lowercased executable basename with Windows script/exe extensions stripped."""
-    name = Path(token).name.lower()
+    """Return lowercased executable basename (across / and \\) with Windows script/exe extensions stripped."""
+    cleaned = str(token).strip().strip("\"'").replace("\\", "/")
+    name = cleaned.rsplit("/", 1)[-1].lower()
     for suffix in _EXE_SUFFIXES:
         if name.endswith(suffix):
             return name[: -len(suffix)]
@@ -837,24 +857,37 @@ def run_command_pruned(
         return ("❌ [Empty Command]", 1)
 
     display_cmd = command if isinstance(command, str) else subprocess.list2cmdline(argv)
+    raw_argv = list(argv)
+    guardrail_argvs: List[Sequence[str]] = []
+    if isinstance(command, str) and "\\" in command:
+        bs_argv = _split_backslash_preserving_argv(command)
+        if bs_argv and list(bs_argv) != raw_argv:
+            guardrail_argvs.append(bs_argv)
+
     resolved_exe = shutil.which(argv[0])
     if resolved_exe:
         argv[0] = resolved_exe
+    guardrail_argvs.append(argv)
 
-    batch_op = _detect_batch_arg_injection(argv)
-    if batch_op is not None:
-        return (
-            f"❌ [Shell Operator Not Supported: '{batch_op}']\n"
-            "Windows .bat/.cmd scripts and batch contexts invoke cmd.exe under the hood and cannot safely receive "
-            "shell metacharacters (&, |, <, >, ^, %, !VAR!, newlines) via bouncer_run.\n"
-            "Action: Pass plain arguments without shell metacharacters, or run directly in the native terminal.",
-            2,
-        )
+    for candidate_argv in guardrail_argvs:
+        batch_op = _detect_batch_arg_injection(candidate_argv)
+        if batch_op is not None:
+            return (
+                f"❌ [Shell Operator Not Supported: '{batch_op}']\n"
+                "Windows .bat/.cmd scripts and batch contexts invoke cmd.exe under the hood and cannot safely receive "
+                "shell metacharacters (&, |, <, >, ^, %, !VAR!, newlines) via bouncer_run.\n"
+                "Action: Pass plain arguments without shell metacharacters, or run directly in the native terminal.",
+                2,
+            )
 
-    leak_violation = _check_command_secret_or_boundary_leak(argv, target_cwd)
-    if leak_violation is not None:
-        logger.warning("Blocked command targeting sensitive/escaping path (%r): %s", sanitize_secrets(display_cmd), leak_violation)
-        return (f"🛡️ [Access Denied]: {leak_violation}", 1)
+        leak_violation = _check_command_secret_or_boundary_leak(candidate_argv, target_cwd)
+        if leak_violation is not None:
+            logger.warning(
+                "Blocked command targeting sensitive/escaping path (%r): %s",
+                sanitize_secrets(display_cmd),
+                leak_violation,
+            )
+            return (f"🛡️ [Access Denied]: {leak_violation}", 1)
 
     disabled = False
     try:
