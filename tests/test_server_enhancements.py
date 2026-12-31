@@ -1,4 +1,6 @@
+import ast
 import asyncio
+import importlib.util
 import sys
 import uuid
 from pathlib import Path
@@ -248,3 +250,186 @@ def test_fastmcp_list_tools_schemas_and_docstrings():
     assert lines_schema is not None
     assert {"items": {"type": "integer"}, "type": "array"} in lines_schema["anyOf"]
     assert {"type": "null"} in lines_schema["anyOf"]
+
+
+# ---------------------------------------------------------------------------
+# 5. MCP Tool Annotations (default + optional Vault tools) & read-only hygiene
+# ---------------------------------------------------------------------------
+
+EXPECTED_TOOL_ANNOTATIONS = {
+    "bouncer_run": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+    "bouncer_scout": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "bouncer_peek": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+    "bouncer_log_decision": {
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": False,
+        "openWorldHint": False,
+    },
+    "bouncer_recall": {
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+}
+
+
+def _extract_annotation_hints(tool) -> dict:
+    ann = getattr(tool, "annotations", None)
+    assert ann is not None, f"Tool {tool.name} is missing MCP ToolAnnotations"
+    dumped = ann.model_dump(by_alias=True) if hasattr(ann, "model_dump") else dict(ann)
+    return {
+        key: dumped.get(key)
+        for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+    }
+
+
+def test_default_mcp_tools_expose_all_four_boolean_annotations():
+    tools = asyncio.run(server.mcp.list_tools())
+    by_name = {t.name: t for t in tools}
+    assert set(by_name.keys()) == {"bouncer_run", "bouncer_scout", "bouncer_peek"}
+
+    for name, tool in by_name.items():
+        hints = _extract_annotation_hints(tool)
+        for key, expected_val in EXPECTED_TOOL_ANNOTATIONS[name].items():
+            assert isinstance(hints[key], bool), f"{name}.{key} must be explicit bool, got {hints[key]!r}"
+            assert hints[key] is expected_val, f"{name}.{key} expected {expected_val}, got {hints[key]}"
+
+
+def test_vault_enabled_mcp_tools_expose_all_four_boolean_annotations(monkeypatch):
+    monkeypatch.setenv("TOKENBOUNCER_ENABLE_VAULT", "1")
+    server_path = TB_DIR / "server.py"
+    spec = importlib.util.spec_from_file_location("_tokenbouncer_server_vault_audit", server_path)
+    assert spec is not None and spec.loader is not None
+    vault_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vault_mod)
+
+    tools = asyncio.run(vault_mod.mcp.list_tools())
+    by_name = {t.name: t for t in tools}
+    assert set(by_name.keys()) == set(EXPECTED_TOOL_ANNOTATIONS.keys())
+
+    for name, tool in by_name.items():
+        hints = _extract_annotation_hints(tool)
+        for key, expected_val in EXPECTED_TOOL_ANNOTATIONS[name].items():
+            assert isinstance(hints[key], bool), f"{name}.{key} must be explicit bool, got {hints[key]!r}"
+            assert hints[key] is expected_val, f"{name}.{key} expected {expected_val}, got {hints[key]}"
+
+
+def test_server_has_no_unlink_calls_and_readonly_tools_never_mutate_session_state(tmp_path, monkeypatch):
+    # Static AST audit: server.py must contain zero .unlink() attribute calls
+    tree = ast.parse((TB_DIR / "server.py").read_text(encoding="utf-8"))
+    unlink_lines = [
+        node.lineno
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and node.attr == "unlink"
+    ]
+    assert unlink_lines == [], f"Unexpected .unlink() call(s) in server.py at lines {unlink_lines}"
+
+    # Runtime audit: bouncer_scout and bouncer_peek read session_state.md once without deleting/archiving it
+    proj = tmp_path / "proj"
+    tb_dir = proj / ".tokenbouncer"
+    tb_dir.mkdir(parents=True)
+    sample = proj / "sample.py"
+    sample.write_text("def hello():\n    return 42\n", encoding="utf-8")
+    state_file = tb_dir / "session_state.md"
+    state_file.write_text("# Snapshot\n- Working on annotations\n", encoding="utf-8")
+    archive_file = tb_dir / "session_state.archived.md"
+
+    test_db = StateDB(db_path=str(tb_dir / "state.db"))
+    monkeypatch.setattr(server, "GLOBAL_STATE_DB", test_db)
+    server._CONSUMED_POST_COMPACT_STATES.clear()
+
+    out1 = server.bouncer_scout("sample.py", cwd=str(proj), session_id="ro-audit-1")
+    assert "Post-Compact Memory Restored" in out1
+    assert "Working on annotations" in out1
+    assert state_file.is_file(), "bouncer_scout must not delete or move session_state.md"
+    assert not archive_file.exists(), "bouncer_scout must not create session_state.archived.md"
+
+    # Second read-only call on a fresh session does not duplicate-inject or delete the file
+    out2 = server.bouncer_peek("sample.py", lines=[1, 2], cwd=str(proj), session_id="ro-audit-2")
+    assert "Post-Compact Memory Restored" not in out2
+    assert state_file.is_file(), "bouncer_peek must not delete or move session_state.md"
+
+    # Corrupted (non-UTF-8) state file is safely ignored by read-only tools without deletion
+    state_file.write_bytes(b"\xff\xfe\x00\x80invalid-utf8")
+    out3 = server.bouncer_peek("sample.py", lines=[1, 2], cwd=str(proj), session_id="ro-audit-3")
+    assert "Post-Compact Memory Restored" not in out3
+    assert state_file.is_file(), "Corrupted session_state.md must not be deleted during read-only tool calls"
+
+
+def test_consume_post_compact_state_archive_failure_never_unlinks(tmp_path, monkeypatch):
+    proj = tmp_path / "proj_fail_archive"
+    tb_dir = proj / ".tokenbouncer"
+    tb_dir.mkdir(parents=True)
+    state_file = tb_dir / "session_state.md"
+    state_file.write_text("# Snapshot\n- Keep me safe\n", encoding="utf-8")
+
+    server._CONSUMED_POST_COMPACT_STATES.clear()
+
+    def _boom(self, target):
+        raise PermissionError("locked archive")
+
+    monkeypatch.setattr(Path, "replace", _boom)
+
+    mem1 = server._consume_post_compact_state(cwd=str(proj))
+    assert "Post-Compact Memory Restored" in mem1
+    assert "Keep me safe" in mem1
+    assert state_file.is_file(), "Archive failure must not fall back to unlink()"
+
+    # Repeated call does not duplicate-inject even though file remains on disk
+    mem2 = server._consume_post_compact_state(cwd=str(proj))
+    assert mem2 == ""
+    assert state_file.is_file()
+
+
+def test_post_compact_abs_path_scout_then_run_archives_without_double_inject(tmp_path, tmp_path_factory, monkeypatch):
+    proj = tmp_path / "proj_abs_handoff"
+    tb_dir = proj / ".tokenbouncer"
+    tb_dir.mkdir(parents=True)
+    # Create outside_cwd in an independent temp dir with no enclosing .git or .tokenbouncer
+    other_dir = tmp_path_factory.mktemp("outside_cwd")
+
+    sample = proj / "app.py"
+    sample.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    state_file = tb_dir / "session_state.md"
+    state_file.write_text("# Snapshot\n- Resume from abs scout\n", encoding="utf-8")
+    archive_file = tb_dir / "session_state.archived.md"
+
+    test_db = StateDB(db_path=str(tb_dir / "state.db"))
+    monkeypatch.setattr(server, "GLOBAL_STATE_DB", test_db)
+    monkeypatch.setattr(server, "run_command_pruned", lambda *args, **kwargs: ("ok\n", 0))
+    monkeypatch.chdir(other_dir)
+    # Ensure resolve_workspace_root uses target_path rather than fixture TOKENBOUNCER_ROOT
+    monkeypatch.delenv("TOKENBOUNCER_ROOT", raising=False)
+
+    sid = f"abs-handoff-{uuid.uuid4().hex[:6]}"
+
+    # Turn 1: bouncer_scout with absolute path and cwd=None injects repo session_state.md without archiving
+    out1 = server.bouncer_scout(str(sample), cwd=None, session_id=sid)
+    assert "Post-Compact Memory Restored" in out1
+    assert "Resume from abs scout" in out1
+    assert state_file.is_file(), "bouncer_scout must not archive session_state.md"
+    assert not archive_file.exists()
+
+    # Turn 2: bouncer_run archives session_state.md without double-injecting
+    out2 = server.bouncer_run("echo ok", cwd=str(proj), session_id=sid)
+    assert "Post-Compact Memory Restored" not in out2
+    assert "Resume from abs scout" not in out2
+    assert not state_file.exists(), "bouncer_run must archive consumed session_state.md"
+    assert archive_file.is_file()

@@ -32,6 +32,8 @@ except (ImportError, ModuleNotFoundError):
     except ImportError:
         from fastmcp import FastMCP
 
+from mcp.types import ToolAnnotations
+
 from tokenbouncer.cli_interceptor import run_command_pruned, peek_target
 from tokenbouncer.config import (
     get_default_timeout,
@@ -134,27 +136,90 @@ RubberLines = Annotated[
     BeforeValidator(PeekLinesInput.coerce_lines),
 ]
 
-def _consume_post_compact_state(cwd: Optional[str] = None) -> str:
+_CONSUMED_POST_COMPACT_STATES: set[Tuple[str, int, int]] = set()
+_MAX_CONSUMED_POST_COMPACT_STATES = 64
+
+
+def _post_compact_state_key(state_path: Any) -> Optional[Tuple[str, int, int]]:
+    """Return a (resolved_path, mtime_ns, size) key for in-memory deduplication."""
+    try:
+        stat = state_path.stat()
+        return (str(state_path.resolve()), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def _remember_consumed_post_compact_state(key: Optional[Tuple[str, int, int]]) -> None:
+    if key is None:
+        return
+    if len(_CONSUMED_POST_COMPACT_STATES) >= _MAX_CONSUMED_POST_COMPACT_STATES:
+        _CONSUMED_POST_COMPACT_STATES.clear()
+    _CONSUMED_POST_COMPACT_STATES.add(key)
+
+
+def _read_post_compact_state(cwd: Optional[str] = None) -> str:
     """
-    Zero-Turn Working Memory Injection:
-    Checks if the opted-in project's .tokenbouncer/session_state.md exists (created before compaction).
-    If present, reads its contents to inject at the top of the very first tool call
-    and archives it so it is only injected once. Never touches global ~/.tokenbouncer/session_state.md.
+    Read-only Zero-Turn Working Memory Injection for read-only tools (bouncer_scout, bouncer_peek):
+    Reads the opted-in project's .tokenbouncer/session_state.md if present and not yet injected
+    in this server process. Never renames, modifies, or deletes files on disk.
     """
     try:
         state_path = get_project_session_state_path(cwd)
         if state_path is None or not state_path.exists():
             return ""
+        state_key = _post_compact_state_key(state_path)
+        if state_key is not None and state_key in _CONSUMED_POST_COMPACT_STATES:
+            return ""
         content = state_path.read_text(encoding="utf-8").strip()
+        _remember_consumed_post_compact_state(state_key)
+        if content:
+            return f"🧠 [TokenBouncer Post-Compact Memory Restored]\n{content}\n" + ("=" * 55) + "\n\n"
+    except Exception as exc:
+        logger.warning("Failed to read post-compact state (cwd=%r): %s", cwd, exc)
+    return ""
+
+
+def _archive_consumed_post_compact_state(cwd: Optional[str] = None) -> None:
+    """Best-effort archive of a session_state.md already injected by a read-only tool."""
+    if not _CONSUMED_POST_COMPACT_STATES:
+        return
+    try:
+        state_path = get_project_session_state_path(cwd)
+        if state_path is None or not state_path.exists():
+            return
+        state_key = _post_compact_state_key(state_path)
+        if state_key is None or state_key not in _CONSUMED_POST_COMPACT_STATES:
+            return
         archive_path = state_path.with_suffix(".archived.md")
         try:
             state_path.replace(archive_path)
         except Exception as exc:
-            logger.warning("Failed to archive %s to %s: %s", state_path, archive_path, exc)
-            try:
-                state_path.unlink()
-            except Exception as unlink_exc:
-                logger.warning("Failed to unlink %s after archive error: %s", state_path, unlink_exc)
+            logger.warning("Failed to archive %s to %s (leaving file untouched): %s", state_path, archive_path, exc)
+    except Exception as exc:
+        logger.warning("Failed to archive consumed post-compact state (cwd=%r): %s", cwd, exc)
+
+
+def _consume_post_compact_state(cwd: Optional[str] = None) -> str:
+    """
+    Zero-Turn Working Memory Injection:
+    Checks if the opted-in project's .tokenbouncer/session_state.md exists (created before compaction).
+    If present, reads its contents to inject at the top of the very first tool call
+    and archives it so it is only injected once. Never deletes files via unlink() and
+    never touches global ~/.tokenbouncer/session_state.md.
+    """
+    try:
+        state_path = get_project_session_state_path(cwd)
+        if state_path is None or not state_path.exists():
+            return ""
+        state_key = _post_compact_state_key(state_path)
+        already_injected = state_key is not None and state_key in _CONSUMED_POST_COMPACT_STATES
+        content = "" if already_injected else state_path.read_text(encoding="utf-8").strip()
+        _remember_consumed_post_compact_state(state_key)
+        archive_path = state_path.with_suffix(".archived.md")
+        try:
+            state_path.replace(archive_path)
+        except Exception as exc:
+            logger.warning("Failed to archive %s to %s (leaving file untouched): %s", state_path, archive_path, exc)
         if content:
             return f"🧠 [TokenBouncer Post-Compact Memory Restored]\n{content}\n" + ("=" * 55) + "\n\n"
     except Exception as exc:
@@ -195,13 +260,13 @@ def _resolve_guard_cwd(
     return None
 
 
-def _check_and_record_turn(
+def _record_turn_and_guard(
     session_id: Optional[str] = None,
     subagent: bool = False,
     est_tokens: int = 0,
     cwd: Optional[str] = None,
     target_path: Optional[str] = None,
-) -> Tuple[bool, str, str, str, str]:
+) -> Tuple[int, str, str, Optional[str]]:
     effective_session = _resolve_session_id(session_id=session_id, subagent=subagent)
     guard_cwd = _resolve_guard_cwd(cwd=cwd, target_path=target_path)
 
@@ -225,17 +290,65 @@ def _check_and_record_turn(
             logger.warning("Failed to run cache/turn guard for session %s: %s", effective_session, exc)
 
     warning = f"\n\n{guard_msg}" if guard_msg else ""
+    return turn_count, effective_session, warning, guard_cwd
+
+
+def _check_and_record_turn(
+    session_id: Optional[str] = None,
+    subagent: bool = False,
+    est_tokens: int = 0,
+    cwd: Optional[str] = None,
+    target_path: Optional[str] = None,
+) -> Tuple[bool, str, str, str, str]:
+    turn_count, effective_session, warning, guard_cwd = _record_turn_and_guard(
+        session_id=session_id,
+        subagent=subagent,
+        est_tokens=est_tokens,
+        cwd=cwd,
+        target_path=target_path,
+    )
 
     injected_state = ""
     if turn_count == 1 and not subagent:
         if "cwd" in inspect.signature(_consume_post_compact_state).parameters:
-            injected_state = _consume_post_compact_state(cwd=cwd)
+            injected_state = _consume_post_compact_state(cwd=guard_cwd)
         else:
             injected_state = _consume_post_compact_state()
+    elif not subagent:
+        _archive_consumed_post_compact_state(cwd=guard_cwd)
 
     return False, "", effective_session, injected_state, warning
 
-@mcp.tool()
+
+def _check_and_record_readonly_turn(
+    session_id: Optional[str] = None,
+    subagent: bool = False,
+    est_tokens: int = 0,
+    cwd: Optional[str] = None,
+    target_path: Optional[str] = None,
+) -> Tuple[bool, str, str, str, str]:
+    turn_count, effective_session, warning, guard_cwd = _record_turn_and_guard(
+        session_id=session_id,
+        subagent=subagent,
+        est_tokens=est_tokens,
+        cwd=cwd,
+        target_path=target_path,
+    )
+
+    injected_state = ""
+    if turn_count == 1 and not subagent:
+        injected_state = _read_post_compact_state(cwd=guard_cwd)
+
+    return False, "", effective_session, injected_state, warning
+
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+)
 def bouncer_run(
     command: str,
     cwd: Optional[str] = None,
@@ -276,7 +389,14 @@ def bouncer_run(
     output = f"{memory}{out}" if memory else out
     return f"{output}{warning}"
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 def bouncer_scout(
     path: str,
     query: Optional[str] = None,
@@ -289,8 +409,9 @@ def bouncer_scout(
     subagent: bool = False
 ) -> str:
     """
-    Extracts multi-scale Tree-sitter AST outlines (scale="map" or "structural", or a targeted symbol)
-    for source files, or deterministic directory/glob file listings with optional query filtering.
+    Read-only code and directory inspection: extracts multi-scale Tree-sitter AST outlines
+    (scale="map" or "structural", or a targeted symbol) for source files, or deterministic
+    directory/glob file listings with optional query filtering.
     Useful for inspecting large files or directories with bouncer_scout before targeted line reads via bouncer_peek.
     Independent bouncer_scout calls can be batched in parallel; pass cwd to anchor relative paths.
     """
@@ -304,7 +425,7 @@ def bouncer_scout(
         cwd=cwd
     )
     actual_tokens = _estimate_output_tokens(result)
-    blocked, reason, eff_session, memory, warning = _check_and_record_turn(
+    blocked, reason, eff_session, memory, warning = _check_and_record_readonly_turn(
         session_id=session_id,
         subagent=subagent,
         est_tokens=actual_tokens,
@@ -316,7 +437,14 @@ def bouncer_scout(
     output = f"{memory}{result}" if memory else result
     return f"{output}{warning}"
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+)
 def bouncer_peek(
     target: str,
     grep: Optional[str] = None,
@@ -326,14 +454,15 @@ def bouncer_peek(
     subagent: bool = False
 ) -> str:
     """
-    Reads bounded line slices (up to 120 lines for a single slice, or up to 4 slices capped at 180 lines total),
-    grep matches (±2 lines of context when lines is omitted), or #<hash> cached command logs from bouncer_run.
-    Pairs well with bouncer_scout for locating line ranges; independent calls can be batched in parallel.
-    lines accepts "10-25", 10, [10, 25], or [[20, 60], [210, 270]]. Peeking a #<hash> log resets its circuit breaker.
+    Read-only bounded retrieval of file line slices (up to 120 lines for a single slice, or up to 4 slices
+    capped at 180 lines total), grep matches (±2 lines of context when lines is omitted), or #<hash> cached
+    command logs from bouncer_run. Pairs well with bouncer_scout for locating line ranges; independent calls
+    can be batched in parallel. lines accepts "10-25", 10, [10, 25], or [[20, 60], [210, 270]].
+    Peeking a #<hash> log resets its circuit breaker without modifying workspace files.
     """
     result = peek_target(target, grep=grep, lines=lines, cwd=cwd)
     actual_tokens = _estimate_output_tokens(result)
-    blocked, reason, eff_session, memory, warning = _check_and_record_turn(
+    blocked, reason, eff_session, memory, warning = _check_and_record_readonly_turn(
         session_id=session_id,
         subagent=subagent,
         est_tokens=actual_tokens,
@@ -369,7 +498,14 @@ if ENABLE_VAULT:
     from tokenbouncer.adr_generator import log_decision
     from tokenbouncer.vault_recall import recall_vault
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+            openWorldHint=False,
+        )
+    )
     def bouncer_log_decision(
         title: str,
         summary_points: str = "",
@@ -383,7 +519,14 @@ if ENABLE_VAULT:
         decision: Optional[str] = None,
         consequences: Optional[str] = None
     ) -> str:
-        """Logs an architectural note, bugfix postmortem, session handoff checkpoint, or component spec."""
+        """
+        Writes an architectural decision record (adr), bugfix postmortem (bugfix), session handoff (handoff),
+        or component spec (spec) as a Markdown note in the configured Obsidian/ADR vault directory.
+        Overwrites an existing note if one already exists with the same note_type, date, and title.
+        When auto_expand_local=True, runs local `git diff --stat` and may send a local HTTP request to
+        Ollama (`localhost:11434`) to draft the note. Only registered on the MCP server when
+        `obsidian_enabled` is enabled or `TOKENBOUNCER_ENABLE_VAULT=1` is set at startup.
+        """
         return log_decision(
             title=title,
             summary_points=summary_points,
@@ -398,9 +541,21 @@ if ENABLE_VAULT:
             consequences=consequences
         )
 
-    @mcp.tool()
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        )
+    )
     def bouncer_recall(query: str, vault_dir: Optional[str] = None) -> str:
-        """Searches the Obsidian ADR vault and project notes using [[wikilink]] graph topology."""
+        """
+        Read-only search over Markdown notes in the configured Obsidian/ADR vault (or explicit vault_dir)
+        using keyword matching and [[wikilink]] graph topology, returning a compact context card of top matches.
+        Only registered on the MCP server when `obsidian_enabled` is enabled or `TOKENBOUNCER_ENABLE_VAULT=1`
+        is set at startup.
+        """
         return recall_vault(query, vault_dir=vault_dir)
 
 def _reset_default_sessions_on_boot() -> None:

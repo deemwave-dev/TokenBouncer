@@ -37,6 +37,10 @@ def isolate_user_environment(tmp_path, monkeypatch):
             meter._loaded_stats_path = None
             meter._load_lifetime_stats()
 
+    server_mod = sys.modules.get("tokenbouncer.server")
+    if server_mod is not None and hasattr(server_mod, "_CONSUMED_POST_COMPACT_STATES"):
+        server_mod._CONSUMED_POST_COMPACT_STATES.clear()
+
     yield
 
     config_mod = sys.modules.get("tokenbouncer.config")
@@ -54,3 +58,7 @@ def isolate_user_environment(tmp_path, monkeypatch):
             meter._session_saved_bytes = 0
             meter._session_calls = 0
             meter._loaded_stats_path = None
+
+    server_mod = sys.modules.get("tokenbouncer.server")
+    if server_mod is not None and hasattr(server_mod, "_CONSUMED_POST_COMPACT_STATES"):
+        server_mod._CONSUMED_POST_COMPACT_STATES.clear()
